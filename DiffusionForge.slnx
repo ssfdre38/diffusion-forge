@@ -1,0 +1,6 @@
+<Solution>
+  <Project Path="DiffusionForge.csproj" />
+  <Project Path="DiffusionForge.App/DiffusionForge.App.csproj" />
+  <Project Path="DiffusionForge.Core/DiffusionForge.Core.csproj" />
+  <Project Path="DiffusionForge.Tests/DiffusionForge.Tests.csproj" />
+</Solution>
