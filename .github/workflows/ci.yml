@@ -27,6 +27,13 @@ jobs:
             dotnet run -c Release --no-build -- emit "$TMP_DIR/tpu_$arch" --arch "$arch" --backend tpu --tpu-type v6e-4 --name "ci_tpu_$arch"
             python3 -m py_compile "$TMP_DIR/tpu_$arch/train_checkpoint_tpu.py"
           done
+          for preset in tiny b xl; do
+            dotnet run -c Release --no-build -- blueprint --preset "$preset" --json > /dev/null
+            dotnet run -c Release --no-build -- emit-scratch "$TMP_DIR/scratch_cuda_$preset" --preset "$preset" --backend cuda --name "ci_dit_$preset"
+            python3 -m py_compile "$TMP_DIR/scratch_cuda_$preset/model_dit.py" "$TMP_DIR/scratch_cuda_$preset/precache_latents.py" "$TMP_DIR/scratch_cuda_$preset/train_dit_scratch.py"
+            dotnet run -c Release --no-build -- emit-scratch "$TMP_DIR/scratch_tpu_$preset" --preset "$preset" --backend tpu --tpu-type v6e-4 --name "ci_dit_tpu_$preset"
+            python3 -m py_compile "$TMP_DIR/scratch_tpu_$preset/model_dit.py" "$TMP_DIR/scratch_tpu_$preset/precache_latents.py" "$TMP_DIR/scratch_tpu_$preset/train_dit_scratch.py"
+          done
 
   build-and-test-windows:
     runs-on: windows-latest

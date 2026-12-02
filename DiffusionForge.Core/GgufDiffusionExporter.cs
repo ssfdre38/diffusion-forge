@@ -16,10 +16,10 @@ public static class GgufDiffusionExporter
     private sealed record GgufPlannedTensor(
         CheckpointTensorInfo Source,
         uint GgmlType,
-        byte[] EncodedBytes,
+        ulong EncodedByteLength,
         ulong DataOffset);
 
-    /// <summary>Converts a SafeTensors diffusion checkpoint directly into a native GGUF v3 binary file.</summary>
+    /// <summary>Converts a SafeTensors diffusion checkpoint directly into a native GGUF v3 binary file using constant-RAM 2-pass streaming.</summary>
     public static GgufExportSummary Export(
         GgufExportOptions options,
         IProgress<string>? progress = null,
@@ -59,45 +59,34 @@ public static class GgufDiffusionExporter
             ("diffusion.source_architecture", report.DetectedArchitecture.ToString(), 8u)
         };
 
+        // Pass 1 (Zero Payload RAM): compute exact target dtypes, encoded byte lengths, and 32-byte aligned offsets.
         var planned = new List<GgufPlannedTensor>(selected.Count);
         int quantizedCount = 0;
-
-        using (var inFs = new FileStream(inPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+        ulong cursor = 0;
+        for (int i = 0; i < selected.Count; i++)
         {
-            ulong cursor = 0;
-            for (int i = 0; i < selected.Count; i++)
+            ct.ThrowIfCancellationRequested();
+            CheckpointTensorInfo t = selected[i];
+            uint targetType = ResolveGgufTensorType(t, options);
+            if (targetType == (uint)GgufQuantType.Q8_0)
             {
-                ct.ThrowIfCancellationRequested();
-                CheckpointTensorInfo t = selected[i];
-
-                byte[] raw = new byte[t.ByteLength];
-                inFs.Position = (long)(report.TensorDataBaseOffset + t.DataOffset);
-                inFs.ReadExactly(raw);
-
-                uint targetType = ResolveGgufTensorType(t, options);
-                byte[] encoded = EncodeForGguf(raw, t.Dtype, targetType);
-                if (targetType == (uint)GgufQuantType.Q8_0)
-                {
-                    quantizedCount++;
-                }
-
-                ulong alignedOffset = ((cursor + Alignment - 1) / Alignment) * Alignment;
-                planned.Add(new GgufPlannedTensor(t, targetType, encoded, alignedOffset));
-                cursor = alignedOffset + (ulong)encoded.Length;
-
-                if (progress is not null && ((i + 1) % 50 == 0 || i + 1 == selected.Count))
-                {
-                    progress.Report($"Encoded {i + 1:N0} / {selected.Count:N0} tensors for GGUF");
-                }
+                quantizedCount++;
             }
+
+            ulong encodedLen = ComputeGgufByteLength(t.ElementCount, targetType, (ulong)t.ByteLength, t.Dtype);
+            ulong alignedOffset = ((cursor + Alignment - 1) / Alignment) * Alignment;
+            planned.Add(new GgufPlannedTensor(t, targetType, encodedLen, alignedOffset));
+            cursor = alignedOffset + encodedLen;
         }
 
         string? outDir = Path.GetDirectoryName(outPath);
         if (!string.IsNullOrEmpty(outDir)) Directory.CreateDirectory(outDir);
 
+        // Pass 2 (Constant-RAM Streaming): write header, then stream 1 tensor at a time directly from inFs -> outFs.
         string tmpPath = $"{outPath}.tmp.{Guid.NewGuid():N}";
         try
         {
+            using (var inFs = new FileStream(inPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 1024 * 1024))
             using (var outFs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None, 1024 * 1024))
             using (var bw = new BinaryWriter(outFs, Encoding.UTF8, leaveOpen: true))
             {
@@ -132,15 +121,33 @@ public static class GgufDiffusionExporter
                 long baseAligned = ((pos + Alignment - 1) / Alignment) * Alignment;
                 WriteZeroPadding(outFs, (int)(baseAligned - pos));
 
-                foreach (var pt in planned)
+                for (int i = 0; i < planned.Count; i++)
                 {
                     ct.ThrowIfCancellationRequested();
+                    GgufPlannedTensor pt = planned[i];
+
                     long targetFilePos = baseAligned + (long)pt.DataOffset;
                     if (outFs.Position < targetFilePos)
                     {
                         WriteZeroPadding(outFs, (int)(targetFilePos - outFs.Position));
                     }
-                    outFs.Write(pt.EncodedBytes);
+
+                    byte[] raw = new byte[pt.Source.ByteLength];
+                    inFs.Position = (long)(report.TensorDataBaseOffset + pt.Source.DataOffset);
+                    inFs.ReadExactly(raw);
+
+                    byte[] encoded = EncodeForGguf(raw, pt.Source.Dtype, pt.GgmlType);
+                    if ((ulong)encoded.Length != pt.EncodedByteLength)
+                    {
+                        throw new InvalidOperationException(
+                            $"Streaming GGUF byte-length mismatch on '{pt.Source.Name}': planned {pt.EncodedByteLength}, encoded {encoded.Length}.");
+                    }
+                    outFs.Write(encoded);
+
+                    if (progress is not null && ((i + 1) % 50 == 0 || i + 1 == planned.Count))
+                    {
+                        progress.Report($"Streamed {i + 1:N0} / {planned.Count:N0} tensors to GGUF");
+                    }
                 }
             }
 
@@ -203,16 +210,40 @@ public static class GgufDiffusionExporter
         return (proc.ExitCode, string.IsNullOrWhiteSpace(stderr) ? stdout : $"{stdout}\n{stderr}");
     }
 
+    private static ulong ComputeGgufByteLength(long elementCount, uint targetGgmlType, ulong srcByteLength, string srcDtype)
+    {
+        if (elementCount <= 0) return srcByteLength;
+        return targetGgmlType switch
+        {
+            0 => (ulong)elementCount * 4UL,
+            1 or 30 => (ulong)elementCount * 2UL,
+            8 => (ulong)((elementCount + ScalarMath.Q8BlockSize - 1) / ScalarMath.Q8BlockSize) * ScalarMath.Q8BlockBytes,
+            _ => throw new NotSupportedException($"Unsupported GGUF tensor type id {targetGgmlType} (src {srcDtype}).")
+        };
+    }
+
     private static uint ResolveGgufTensorType(CheckpointTensorInfo t, GgufExportOptions options)
     {
         if (options.QuantType == GgufQuantType.Q8_0)
         {
-            bool is1DOrNorm = t.Shape.Length <= 1
+            string lower = t.Name.ToLowerInvariant();
+            bool isPrecisionSensitive = t.Shape.Length <= 1
                 || t.Component == ComponentKind.Vae
-                || t.Name.Contains("norm", StringComparison.OrdinalIgnoreCase)
-                || t.Name.EndsWith(".bias", StringComparison.OrdinalIgnoreCase);
+                || lower.Contains("norm")
+                || lower.EndsWith(".bias")
+                || lower.Contains("conv_in")
+                || lower.Contains("conv_out")
+                || lower.Contains("img_in")
+                || lower.Contains("x_embedder")
+                || lower.Contains("patch_embed")
+                || lower.Contains("time_embed")
+                || lower.Contains("time_in")
+                || lower.Contains("t_embedder")
+                || lower.Contains("label_emb")
+                || lower.Contains("y_embedder")
+                || lower.Contains("final_layer");
 
-            if (options.KeepOneDimTensorsFloat && is1DOrNorm)
+            if (options.KeepOneDimTensorsFloat && isPrecisionSensitive)
             {
                 return (uint)GgufQuantType.F16;
             }
@@ -266,6 +297,7 @@ public static class GgufDiffusionExporter
         DiffusionArch.Flux1 or DiffusionArch.Flux2 => "flux",
         DiffusionArch.Wan => "wan",
         DiffusionArch.Ltx2 => "ltx",
+        DiffusionArch.HavenDit => "haven_dit",
         _ => "sdxl"
     };
 

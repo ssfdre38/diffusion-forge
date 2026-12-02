@@ -25,8 +25,15 @@ public static class TestRunner
             Test("BuilderBlockWeightedLinearAndSlerpMerge", () => TestBlockMerge(tempRoot));
             Test("BuilderBakesMultipleLorasExactMatrixMath", () => TestMultiLoraBake(tempRoot));
             Test("NativeGgufV3ExportAndInspectorRoundTrip", () => TestGgufExportAndRoundTrip(tempRoot));
+            Test("GgufExporterStreamingPrecisionGuardsAndHavenDit", () => TestGgufPrecisionGuardsAndHavenDit(tempRoot));
             Test("TrainingPipelineEmitterCudaAndCloudTpu", () => TestEmitter(tempRoot));
+            Test("TrainingPipelineEmitterFixesSdxlFluxAndTpuSharding", () => TestEmitterArchFixes(tempRoot));
             Test("HavenDiffusionClientProbeAndSmokeRenderMocked", () => TestHavenClientAsync().GetAwaiter().GetResult());
+            Test("DatasetFoundryProbesDedupeAndTarShards", () => TestDatasetFoundryAsync(tempRoot).GetAwaiter().GetResult());
+            Test("VisionShardCaptionerHavenMockAndRefusalGuard", () => TestVisionCaptionerAsync(tempRoot).GetAwaiter().GetResult());
+            Test("DitBlueprintPresetsParameterFlopAndStageMath", TestDitBlueprintPresets);
+            Test("DitBlueprintFormatReportDecimalFormatting", TestDitBlueprintFormatting);
+            Test("ScratchDitEmitterCudaAndTpuCompleteBundles", () => TestScratchDitEmitter(tempRoot));
         }
         finally
         {
@@ -314,6 +321,230 @@ public static class TestRunner
 
         byte[] img = await HavenDiffusionClient.SmokeRenderAsync("http://127.0.0.1:1234", "cyber forge", httpHandler: handler);
         Assert(img.Length == 8 && img[0] == 137, "Smoke render bytes mismatch");
+    }
+
+    private static void TestGgufPrecisionGuardsAndHavenDit(string root)
+    {
+        string inPath = Path.Combine(root, "haven_dit_sample.safetensors");
+        string ggufPath = Path.Combine(root, "haven_dit_q8.gguf");
+
+        float[] mat64 = Enumerable.Range(0, 64).Select(i => (i - 32) * 0.1f).ToArray();
+        WriteSyntheticSafeTensors(inPath, new()
+        {
+            ["patch_embed.weight"] = ("F32", [2, 32], mat64),
+            ["t_embedder.mlp.0.weight"] = ("F32", [2, 32], mat64),
+            ["blocks.0.self_attn.q_proj.weight"] = ("F32", [2, 32], mat64),
+            ["final_layer.linear.weight"] = ("F32", [2, 32], mat64)
+        });
+
+        var stRep = CheckpointInspector.Inspect(inPath);
+        Assert(stRep.DetectedArchitecture == DiffusionArch.HavenDit, $"Expected HavenDit arch, got {stRep.DetectedArchitecture}");
+        Assert(stRep.DetectedPrediction == PredictionType.FlowMatching, $"Expected FlowMatching prediction, got {stRep.DetectedPrediction}");
+        Assert(stRep.Tensors.All(t => t.Component == ComponentKind.Backbone), "All HavenDiT weights should classify as Backbone");
+
+        var summary = GgufDiffusionExporter.Export(new GgufExportOptions
+        {
+            InputSafeTensorsPath = inPath,
+            OutputGgufPath = ggufPath,
+            QuantType = GgufQuantType.Q8_0,
+            KeepOneDimTensorsFloat = true
+        });
+
+        Assert(summary.ArchTag == "haven_dit", $"Expected haven_dit GGUF tag, got {summary.ArchTag}");
+        Assert(summary.ExportedTensors == 4 && summary.QuantizedTensors == 1,
+            $"Only blocks.0.self_attn.q_proj.weight should quantize to Q8_0, got {summary.QuantizedTensors}/4");
+
+        var gRep = CheckpointInspector.Inspect(ggufPath);
+        Assert(gRep.DetectedArchitecture == DiffusionArch.HavenDit, $"Expected HavenDit after GGUF round-trip, got {gRep.DetectedArchitecture}");
+        Assert(gRep.Tensors.Single(t => t.Name == "blocks.0.self_attn.q_proj.weight").Dtype == "Q8_0", "Attention projection should be Q8_0");
+        Assert(gRep.Tensors.Single(t => t.Name == "patch_embed.weight").Dtype == "F16", "patch_embed must stay F16");
+        Assert(gRep.Tensors.Single(t => t.Name == "t_embedder.mlp.0.weight").Dtype == "F16", "t_embedder must stay F16");
+        Assert(gRep.Tensors.Single(t => t.Name == "final_layer.linear.weight").Dtype == "F16", "final_layer must stay F16");
+    }
+
+    private static void TestEmitterArchFixes(string root)
+    {
+        var sdxlCuda = TrainingPipelineEmitter.Emit(
+            TrainingPipelineEmitter.CreateDefaultProfile(DiffusionArch.Sdxl, ComputeTarget.CudaDiffusers, "test_sdxl"),
+            Path.Combine(root, "fix_sdxl_cuda"));
+        string sdxlPy = sdxlCuda.Files["train_checkpoint_cuda.py"];
+        Assert(sdxlPy.Contains("CLIPTextModelWithProjection") && sdxlPy.Contains("added_cond_kwargs"),
+            "SDXL CUDA script must wire dual text encoder + added_cond_kwargs");
+        Assert(!sdxlPy.Contains("model.diffusion_model.{k}"),
+            "Diffusers export must not fabricate mismatched LDM prefixes");
+
+        var fluxTpu = TrainingPipelineEmitter.Emit(
+            TrainingPipelineEmitter.CreateDefaultProfile(DiffusionArch.Flux1, ComputeTarget.CloudTpuXla, "test_flux"),
+            Path.Combine(root, "fix_flux_tpu"));
+        string fluxPy = fluxTpu.Files["train_checkpoint_tpu.py"];
+        Assert(fluxPy.Contains("FluxTransformer2DModel") && fluxPy.Contains("pack_flux_latents") && fluxPy.Contains("noise.float() - latents.float()"),
+            "FLUX.1 TPU script must use FluxTransformer2DModel + Rectified Flow velocity target");
+        Assert(fluxPy.Contains("files[index::world_size]") && fluxPy.Contains("args.grad_accum"),
+            "TPU script must shard disjoint files per chip and support batching/grad_accum");
+    }
+
+    private static async Task TestDatasetFoundryAsync(string root)
+    {
+        string rawDir = Path.Combine(root, "raw_ds");
+        string shardsDir = Path.Combine(root, "shards_ds");
+        Directory.CreateDirectory(rawDir);
+
+        byte[] goodPng = BuildMinimalPng(512, 512, includeIend: true, tagByte: 1);
+        byte[] goodPngDup = BuildMinimalPng(512, 512, includeIend: true, tagByte: 1); // exact SHA-256 dupe
+        byte[] widePng = BuildMinimalPng(768, 512, includeIend: true, tagByte: 2);
+        byte[] lowResPng = BuildMinimalPng(128, 128, includeIend: true, tagByte: 3);
+        byte[] truncPng = BuildMinimalPng(512, 512, includeIend: false, tagByte: 4);
+        byte[] gifBytes = Encoding.ASCII.GetBytes("GIF89a\x01\x00\x01\x00\x00\x00\x00;");
+
+        File.WriteAllBytes(Path.Combine(rawDir, "a_square.png"), goodPng);
+        File.WriteAllText(Path.Combine(rawDir, "a_square.txt"), "a glowing cobalt turbine");
+        File.WriteAllBytes(Path.Combine(rawDir, "b_dupe.png"), goodPngDup);
+        File.WriteAllBytes(Path.Combine(rawDir, "c_wide.png"), widePng);
+        File.WriteAllText(Path.Combine(rawDir, "c_wide.txt"), "panoramic mountain forge");
+        File.WriteAllBytes(Path.Combine(rawDir, "d_tiny.png"), lowResPng);
+        File.WriteAllBytes(Path.Combine(rawDir, "e_corrupt.png"), truncPng);
+        File.WriteAllBytes(Path.Combine(rawDir, "f_anim.gif"), gifBytes);
+
+        var summary = await DatasetFoundry.CurateAndShardAsync(new DatasetFoundryOptions
+        {
+            InputDirectory = rawDir,
+            OutputShardsDirectory = shardsDir,
+            TargetResolution = 512,
+            MinShortSide = 256,
+            SamplesPerShard = 10,
+            DeduplicateSha256 = true
+        });
+
+        Assert(summary.TotalFilesScanned == 6, $"Expected 6 scanned, got {summary.TotalFilesScanned}");
+        Assert(summary.KeptSamples == 2, $"Expected 2 kept samples, got {summary.KeptSamples}");
+        Assert(summary.CaptionedSamples == 2, $"Expected 2 captioned, got {summary.CaptionedSamples}");
+        Assert(summary.RejectedDuplicates == 1, $"Expected 1 duplicate rejected, got {summary.RejectedDuplicates}");
+        Assert(summary.RejectedLowRes == 1, $"Expected 1 low-res rejected, got {summary.RejectedLowRes}");
+        Assert(summary.RejectedCorrupt == 1, $"Expected 1 truncated PNG rejected, got {summary.RejectedCorrupt}");
+        Assert(summary.RejectedAnimatedOrUnsupported == 1, $"Expected 1 GIF rejected, got {summary.RejectedAnimatedOrUnsupported}");
+        Assert(File.Exists(summary.ManifestPath), "Missing dataset_manifest.json");
+        Assert(summary.Shards.Count == 1, $"Expected 1 shard, got {summary.Shards.Count}");
+
+        var entries = PosixTarWriter.ReadAllEntries(Path.Combine(shardsDir, summary.Shards[0].FileName));
+        Assert(entries.Count == 6, $"Expected 6 tar entries (2 samples x [img,txt,json]), got {entries.Count}");
+        Assert(entries.Any(e => e.Name.EndsWith(".txt") && Encoding.UTF8.GetString(e.Data).Contains("cobalt turbine")),
+            "Caption entry missing from POSIX tar shard");
+    }
+
+    private static async Task TestVisionCaptionerAsync(string root)
+    {
+        string capDir = Path.Combine(root, "cap_ds");
+        Directory.CreateDirectory(capDir);
+        string img1 = Path.Combine(capDir, "01_scene.png");
+        string img2 = Path.Combine(capDir, "02_refusal.png");
+        File.WriteAllBytes(img1, BuildMinimalPng(512, 512, true, 11));
+        File.WriteAllBytes(img2, BuildMinimalPng(512, 512, true, 22));
+
+        int callCount = 0;
+        var handler = new MockHttpHandler(req =>
+        {
+            string path = req.RequestUri!.AbsolutePath;
+            if (path == "/health") return """{"status":"ok","vision":true}""";
+            if (path == "/v1/models") return """{"data":[{"id":"plain-text-llm"},{"id":"gemma4.5-e4b-iq4xs-mmproj.gguf"}]}""";
+            callCount++;
+            string reply = callCount == 1
+                ? "<|channel>thought\nchecking image<channel|>Here is the caption: \"A sleek obsidian workshop lit by cyan LEDs.\""
+                : "I'm sorry, I cannot assist with describing this image.";
+            return JsonSerializer.Serialize(new { choices = new[] { new { message = new { content = reply } } } });
+        });
+
+        var (visionConfirmed, models) = await VisionShardCaptioner.DiscoverVisionModelsAsync("http://127.0.0.1:11436", httpHandler: handler);
+        Assert(visionConfirmed, "Expected /health vision=true confirmed");
+        Assert(models.Count == 2 && models[0].Contains("mmproj"), $"Expected mmproj ranked first, got {string.Join(',', models)}");
+
+        var opts = new VisionCaptionOptions { EndpointUrl = "http://127.0.0.1:11436", ModelName = "auto", Concurrency = 1 };
+        var batch = await VisionShardCaptioner.CaptionDirectoryAsync(capDir, opts, httpHandler: handler);
+        Assert(batch.Captioned == 1 && batch.SkippedRefusals == 1, $"Expected 1 captioned + 1 refusal skipped, got {batch.Captioned}/{batch.SkippedRefusals}");
+        string saved = File.ReadAllText(Path.ChangeExtension(img1, ".txt"));
+        Assert(saved == "A sleek obsidian workshop lit by cyan LEDs.", $"Cleaned caption mismatch: '{saved}'");
+        Assert(!File.Exists(Path.ChangeExtension(img2, ".txt")), "Refusal must never write a poisoned .txt sidecar");
+    }
+
+    private static void TestDitBlueprintPresets()
+    {
+        DitPreset[] presets = [DitPreset.Tiny, DitPreset.Small, DitPreset.Base, DitPreset.Large, DitPreset.Xl];
+        long prevParams = 0;
+        foreach (var preset in presets)
+        {
+            var profile = DitBlueprint.CreatePreset(preset, ComputeTarget.CloudTpuXla, $"test_{preset}");
+            var est = DitBlueprint.Estimate(profile);
+            Assert(est.TotalParameters > prevParams, $"Expected monotonic parameter growth for {preset}");
+            Assert(profile.HeadDim % 4 == 0, $"2D RoPE requires HeadDim divisible by 4 for {preset}");
+            Assert(est.GflopsPerImageAt256 < est.GflopsPerImageAt512 && est.GflopsPerImageAt512 < est.GflopsPerImageAt1024,
+                $"Expected GFLOPs to increase with resolution for {preset}");
+            Assert(profile.Stages.Count == 3 && est.TotalCurriculumSteps > 0, $"Expected 3 progressive stages for {preset}");
+            Assert(DitBlueprint.FormatReport(profile, est).Contains(profile.ModelName), "Blueprint report missing model name");
+            prevParams = est.TotalParameters;
+        }
+    }
+
+    private static void TestDitBlueprintFormatting()
+    {
+        var profile = DitBlueprint.CreatePreset(DitPreset.Base, ComputeTarget.CloudTpuXla, "format_check");
+        var est = DitBlueprint.Estimate(profile);
+        string report = DitBlueprint.FormatReport(profile, est);
+        Assert(report.Contains("(420.9M)"), $"Expected '(420.9M)' in blueprint report, got:\n{report}");
+        Assert(report.Contains("256px=153.1 GF") && report.Contains("512px=640.7 GF") && report.Contains("1024px=3460.9 GF"),
+            $"Expected decimal GFLOPs formatting in blueprint report, got:\n{report}");
+    }
+
+    private static void TestScratchDitEmitter(string root)
+    {
+        var tpuBundle = ScratchDitEmitter.Emit(
+            DitBlueprint.CreatePreset(DitPreset.Base, ComputeTarget.CloudTpuXla, "haven_rf_base"),
+            Path.Combine(root, "scratch_tpu"));
+        Assert(tpuBundle.Files.ContainsKey("dit_config.json"), "Missing dit_config.json");
+        Assert(tpuBundle.Files.ContainsKey("model_dit.py"), "Missing model_dit.py");
+        Assert(tpuBundle.Files.ContainsKey("precache_latents.py"), "Missing precache_latents.py");
+        Assert(tpuBundle.Files.ContainsKey("train_dit_scratch.py"), "Missing train_dit_scratch.py");
+        Assert(tpuBundle.Files.ContainsKey("provision_tpu.sh"), "Missing provision_tpu.sh");
+        Assert(tpuBundle.Files.ContainsKey("run_tpu_foundry.sh"), "Missing run_tpu_foundry.sh");
+
+        using var cfgDoc = JsonDocument.Parse(tpuBundle.Files["dit_config.json"]);
+        Assert(cfgDoc.RootElement.GetProperty("architecture").GetString() == "haven_dit_rf", "Config arch mismatch");
+        Assert(tpuBundle.Files["model_dit.py"].Contains("class HavenDiT") && tpuBundle.Files["model_dit.py"].Contains("build_2d_rope_freqs"),
+            "model_dit.py missing core HavenDiT classes");
+        Assert(tpuBundle.Files["train_dit_scratch.py"].Contains("sample_rectified_flow") && tpuBundle.Files["train_dit_scratch.py"].Contains("--synthetic"),
+            "train_dit_scratch.py missing Rectified Flow sampler or synthetic smoke mode");
+
+        var cudaBundle = ScratchDitEmitter.Emit(
+            DitBlueprint.CreatePreset(DitPreset.Tiny, ComputeTarget.CudaDiffusers, "haven_rf_tiny"),
+            Path.Combine(root, "scratch_cuda"));
+        Assert(cudaBundle.Files.ContainsKey("run_foundry.sh") && File.Exists(Path.Combine(cudaBundle.OutputDirectory, "model_dit.py")),
+            "Missing CUDA scratch foundry files");
+    }
+
+    private static byte[] BuildMinimalPng(int width, int height, bool includeIend, byte tagByte)
+    {
+        using var ms = new MemoryStream();
+        ms.Write([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]); // PNG signature
+        byte[] ihdr = new byte[13];
+        BinaryPrimitives.WriteUInt32BigEndian(ihdr.AsSpan(0, 4), (uint)width);
+        BinaryPrimitives.WriteUInt32BigEndian(ihdr.AsSpan(4, 4), (uint)height);
+        ihdr[8] = 8; // bit depth
+        ihdr[9] = 2; // RGB
+        WritePngChunk(ms, "IHDR", ihdr);
+        WritePngChunk(ms, "IDAT", [0x78, 0x9C, 0x63, tagByte, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01]);
+        if (includeIend)
+        {
+            ms.Write([0x00, 0x00, 0x00, 0x00, (byte)'I', (byte)'E', (byte)'N', (byte)'D', 0xAE, 0x42, 0x60, 0x82]);
+        }
+        return ms.ToArray();
+    }
+
+    private static void WritePngChunk(Stream s, string type, byte[] data)
+    {
+        Span<byte> len = stackalloc byte[4];
+        BinaryPrimitives.WriteUInt32BigEndian(len, (uint)data.Length);
+        s.Write(len);
+        s.Write(Encoding.ASCII.GetBytes(type));
+        s.Write(data);
+        s.Write([0, 0, 0, 0]); // placeholder CRC (header/IEND probe only checks structure)
     }
 
     private static void WriteSyntheticSafeTensors(string path, Dictionary<string, (string Dtype, long[] Shape, float[] Values)> tensors)

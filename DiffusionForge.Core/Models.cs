@@ -14,7 +14,8 @@ public enum DiffusionArch
     Flux1,
     Flux2,
     Wan,
-    Ltx2
+    Ltx2,
+    HavenDit
 }
 
 /// <summary>Functional component role inside a bundled diffusion checkpoint.</summary>

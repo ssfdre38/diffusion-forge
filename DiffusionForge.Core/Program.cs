@@ -3,7 +3,7 @@ using System.Text.Json;
 
 namespace DiffusionForge.Core;
 
-/// <summary>Headless CLI entrypoint for inspecting, merging, baking LoRAs, exporting GGUF, and emitting training jobs.</summary>
+/// <summary>Headless CLI entrypoint for inspecting, curating, captioning, designing, merging, baking LoRAs, exporting GGUF, and emitting training jobs.</summary>
 public static class Program
 {
     public static int Main(string[] args)
@@ -27,6 +27,10 @@ public static class Program
                 "bake-lora" => RunBakeLora(rest),
                 "export-gguf" => RunExportGguf(rest),
                 "emit" => RunEmit(rest),
+                "curate" => RunCurateAsync(rest).GetAwaiter().GetResult(),
+                "caption" => RunCaptionAsync(rest).GetAwaiter().GetResult(),
+                "blueprint" => RunBlueprint(rest),
+                "emit-scratch" => RunEmitScratch(rest),
                 "haven-check" => RunHavenCheckAsync(rest).GetAwaiter().GetResult(),
                 _ => UnknownCommand(cmd)
             };
@@ -231,6 +235,115 @@ public static class Program
         return 0;
     }
 
+    private static async Task<int> RunCurateAsync(string[] args)
+    {
+        if (args.Length < 2)
+        {
+            Console.Error.WriteLine("Usage: diffusion-forge curate <raw_dir> <shards_dir> [--res 512] [--min-side 256] [--max-aspect 2.5] [--shard-size 1000] [--require-caption] [--no-dedupe] [--json]");
+            return 2;
+        }
+
+        var options = new DatasetFoundryOptions
+        {
+            InputDirectory = args[0],
+            OutputShardsDirectory = args[1],
+            TargetResolution = GetIntArg(args, "--res", 512),
+            MinShortSide = GetIntArg(args, "--min-side", 256),
+            MaxAspectRatio = GetDoubleArg(args, "--max-aspect", 2.5),
+            SamplesPerShard = GetIntArg(args, "--shard-size", 1000),
+            DeduplicateSha256 = !HasFlag(args, "--no-dedupe"),
+            RequireCaption = HasFlag(args, "--require-caption")
+        };
+
+        var progress = HasFlag(args, "--json") ? null : new Progress<string>(Console.WriteLine);
+        var summary = await DatasetFoundry.CurateAndShardAsync(options, progress).ConfigureAwait(false);
+
+        if (HasFlag(args, "--json"))
+        {
+            Console.WriteLine(JsonSerializer.Serialize(summary, new JsonSerializerOptions { WriteIndented = true }));
+            return 0;
+        }
+
+        Console.WriteLine($"Dataset Foundry Sharding Complete: {summary.OutputShardsDirectory}");
+        Console.WriteLine($"  Scanned / Kept      : {summary.TotalFilesScanned:N0} scanned | {summary.KeptSamples:N0} kept ({summary.CaptionedSamples:N0} captioned)");
+        Console.WriteLine($"  Rejected            : corrupt={summary.RejectedCorrupt} animated/unsupported={summary.RejectedAnimatedOrUnsupported} low-res={summary.RejectedLowRes} aspect={summary.RejectedExtremeAspect} dupes={summary.RejectedDuplicates} no-caption={summary.RejectedMissingCaption}");
+        Console.WriteLine($"  Shards / Size       : {summary.Shards.Count:N0} POSIX .tar shards ({CheckpointInspector.FormatBytes(summary.TotalPackedBytes)}) | Manifest: {summary.ManifestPath}");
+        foreach (var (bucket, count) in summary.BucketHistogram.OrderByDescending(kv => kv.Value).Take(8))
+        {
+            Console.WriteLine($"    - bucket {bucket,-10} : {count:N0} samples");
+        }
+        return 0;
+    }
+
+    private static async Task<int> RunCaptionAsync(string[] args)
+    {
+        string? testImage = GetStringArgOrNull(args, "--test-image");
+        if (args.Length < 1 && testImage is null)
+        {
+            Console.Error.WriteLine("Usage: diffusion-forge caption <dir> [--endpoint http://127.0.0.1:11436] [--model auto] [--style dense|tags] [--concurrency 1] [--overwrite] [--test-image path]");
+            return 2;
+        }
+
+        var options = new VisionCaptionOptions
+        {
+            EndpointUrl = GetStringArg(args, "--endpoint", "http://127.0.0.1:11436"),
+            ModelName = GetStringArg(args, "--model", "auto"),
+            Style = GetStringArg(args, "--style", "dense").Equals("tags", StringComparison.OrdinalIgnoreCase)
+                ? FoundryCaptionStyle.ShortTags
+                : FoundryCaptionStyle.DenseProse,
+            Concurrency = GetIntArg(args, "--concurrency", 1),
+            OverwriteExisting = HasFlag(args, "--overwrite")
+        };
+
+        if (!string.IsNullOrWhiteSpace(testImage))
+        {
+            var prev = await VisionShardCaptioner.TestSingleImageAsync(testImage, options).ConfigureAwait(false);
+            Console.WriteLine($"Vision Caption Preview ({prev.ResolvedModel}, {prev.ElapsedMs} ms, refusal={prev.WasRefusal}):");
+            Console.WriteLine(prev.CleanedCaption);
+            return prev.WasRefusal ? 1 : 0;
+        }
+
+        var progress = new Progress<string>(Console.WriteLine);
+        var summary = await VisionShardCaptioner.CaptionDirectoryAsync(args[0], options, progress).ConfigureAwait(false);
+        Console.WriteLine($"Vision Captioning Complete ({summary.ResolvedModel}): {summary.Directory}");
+        Console.WriteLine($"  Total / Written     : {summary.TotalImages:N0} images | written={summary.Captioned:N0} skipped={summary.SkippedExisting:N0} refused={summary.SkippedRefusals:N0} failed={summary.Failed:N0}");
+        return summary.Failed > 0 && summary.Captioned == 0 ? 1 : 0;
+    }
+
+    private static int RunBlueprint(string[] args)
+    {
+        var profile = ParseScratchProfile(args);
+        var est = DitBlueprint.Estimate(profile);
+        if (HasFlag(args, "--json"))
+        {
+            Console.WriteLine(JsonSerializer.Serialize(new { profile, estimate = est }, new JsonSerializerOptions { WriteIndented = true }));
+            return 0;
+        }
+
+        Console.WriteLine(DitBlueprint.FormatReport(profile, est));
+        return 0;
+    }
+
+    private static int RunEmitScratch(string[] args)
+    {
+        if (args.Length < 1)
+        {
+            Console.Error.WriteLine("Usage: diffusion-forge emit-scratch <out_dir> [--preset tiny|s|b|l|xl] [--backend cuda|tpu] [--vae flux16|sdxl4|custom] [--te t5base|t5large|t5xxl|clipl] [--name haven_dit_v1] [--tpu-type v6e-4]");
+            return 2;
+        }
+
+        var profile = ParseScratchProfile(args.Skip(1).ToArray()) with
+        {
+            OutputDir = args[0],
+            TpuAcceleratorType = GetStringArg(args, "--tpu-type", "v6e-4")
+        };
+
+        var bundle = ScratchDitEmitter.Emit(profile, args[0]);
+        Console.WriteLine($"Emitted From-Scratch Rectified Flow DiT Foundry ({bundle.Profile.Preset} / {bundle.Estimate.TotalParameters / 1_000_000.0:0.0}M params / {bundle.Profile.Backend}): {bundle.OutputDirectory}");
+        foreach (string f in bundle.Files.Keys) Console.WriteLine($"  - {f}");
+        return 0;
+    }
+
     private static async Task<int> RunHavenCheckAsync(string[] args)
     {
         string url = GetStringArg(args, "--url", "http://127.0.0.1:1234");
@@ -243,6 +356,36 @@ public static class Program
         Console.WriteLine($"Haven Diffusion Online ({t.ServerUrl}) | Active: {t.ActiveModel ?? "N/A"}");
         foreach (string m in t.Models) Console.WriteLine($"  - {m}");
         return 0;
+    }
+
+    private static ScratchDitProfile ParseScratchProfile(string[] args)
+    {
+        DitPreset preset = GetStringArg(args, "--preset", "b").ToLowerInvariant() switch
+        {
+            "tiny" => DitPreset.Tiny,
+            "s" or "small" => DitPreset.Small,
+            "l" or "large" => DitPreset.Large,
+            "xl" => DitPreset.Xl,
+            _ => DitPreset.Base
+        };
+        ComputeTarget backend = GetStringArg(args, "--backend", "tpu").Equals("cuda", StringComparison.OrdinalIgnoreCase)
+            ? ComputeTarget.CudaDiffusers
+            : ComputeTarget.CloudTpuXla;
+        FoundryVaeKind vae = GetStringArg(args, "--vae", "flux16").ToLowerInvariant() switch
+        {
+            "sdxl4" or "sdxl" => FoundryVaeKind.Sdxl4Ch,
+            "custom" or "cleanroom" => FoundryVaeKind.CleanRoomCustom,
+            _ => FoundryVaeKind.Flux16Ch
+        };
+        FoundryTextEncoderKind te = GetStringArg(args, "--te", "t5base").ToLowerInvariant() switch
+        {
+            "t5large" => FoundryTextEncoderKind.T5Large,
+            "t5xxl" => FoundryTextEncoderKind.T5Xxl,
+            "clipl" or "clip" => FoundryTextEncoderKind.ClipL,
+            _ => FoundryTextEncoderKind.T5Base
+        };
+        string name = GetStringArg(args, "--name", "haven_dit_v1");
+        return DitBlueprint.CreatePreset(preset, backend, name, vae, te);
     }
 
     private static ScalarPrecision ParsePrecision(string raw) => raw.ToLowerInvariant() switch
@@ -262,15 +405,21 @@ public static class Program
     private static void PrintUsage()
     {
         Console.WriteLine("""
-            Diffusion Forge — Full Image Checkpoint Workbench, Block Merger, LoRA Baker & GGUF Builder (.NET 10)
-            Commands:
-              inspect      <model.safetensors|model.gguf> [--json]
-              forge        <in.safetensors> <out.safetensors> [--precision bf16|fp16|fp32|preserve] [--swap-vae vae.safetensors] [--keep-ema]
-              merge        <a.safetensors> <b.safetensors> <out.safetensors> [--alpha 0.5] [--in-alpha ..] [--mid-alpha ..] [--out-alpha ..] [--slerp]
-              bake-lora    <base.safetensors> <lora.safetensors> <out.safetensors> [--strength 1.0]
-              export-gguf  <in.safetensors> <out.gguf> [--quant q8_0|bf16|f16|f32] [--backbone-only]
-              emit         <out_dir> [--arch sd15|sdxl|ponyxl|flux1] [--backend cuda|tpu] [--name ckpt]
-              haven-check  [--url http://127.0.0.1:1234]
+            Diffusion Forge — From-Scratch Image Model Foundry & Streaming Checkpoint Workbench (.NET 10)
+            Checkpoint Workbench Commands:
+              inspect       <model.safetensors|model.gguf> [--json]
+              forge         <in.safetensors> <out.safetensors> [--precision bf16|fp16|fp32|preserve] [--swap-vae vae.safetensors] [--keep-ema]
+              merge         <a.safetensors> <b.safetensors> <out.safetensors> [--alpha 0.5] [--in-alpha ..] [--mid-alpha ..] [--out-alpha ..] [--slerp]
+              bake-lora     <base.safetensors> <lora.safetensors> <out.safetensors> [--strength 1.0]
+              export-gguf   <in.safetensors> <out.gguf> [--quant q8_0|bf16|f16|f32] [--backbone-only]
+              emit          <out_dir> [--arch sd15|sdxl|ponyxl|flux1] [--backend cuda|tpu] [--name ckpt]
+              haven-check   [--url http://127.0.0.1:1234]
+
+            From-Scratch Foundry Commands:
+              curate        <raw_dir> <shards_dir> [--res 512] [--min-side 256] [--shard-size 1000] [--require-caption] [--json]
+              caption       <dir> [--endpoint http://127.0.0.1:11436] [--model auto] [--style dense|tags] [--test-image img.png]
+              blueprint     [--preset tiny|s|b|l|xl] [--vae flux16|sdxl4|custom] [--te t5base|t5large|t5xxl|clipl] [--backend cuda|tpu] [--json]
+              emit-scratch  <out_dir> [--preset tiny|s|b|l|xl] [--backend cuda|tpu] [--vae flux16|sdxl4|custom] [--te t5base|t5large|t5xxl|clipl] [--name haven_dit_v1]
             """);
     }
 
@@ -288,6 +437,9 @@ public static class Program
         }
         return null;
     }
+
+    private static int GetIntArg(string[] args, string key, int fallback) =>
+        int.TryParse(GetStringArg(args, key, ""), CultureInfo.InvariantCulture, out int v) ? v : fallback;
 
     private static double GetDoubleArg(string[] args, string key, double fallback) =>
         double.TryParse(GetStringArg(args, key, ""), CultureInfo.InvariantCulture, out double v) ? v : fallback;
