@@ -1,5 +1,7 @@
 # Diffusion Forge
 
+[![License](https://img.shields.io/badge/License-AGPLv3%20%7C%20Commercial%20%7C%20Resell-purple.svg)](#license)
+
 **Zero-Dependency From-Scratch Image Model Studio (.NET 10)**
 
 Build a **brand-new image generation model completely from scratch using your own training images** — without downloading someone else's pretrained checkpoint or gluing five separate tools together.
@@ -52,3 +54,15 @@ dotnet run -- train ./my_model --phase all
 dotnet run -- generate ./my_model --prompt "your prompt here" --out ./my_model/out/sample.png
 dotnet run -- package ./my_model ./my_model/out/my_model_bundle.safetensors --gguf ./my_model/out/my_model-q8_0.gguf
 ```
+
+## License
+
+**Copyright (C) 2026 Daniel Elliott / Barrer Software.**
+
+`diffusion-forge` is **multi-licensed**:
+
+- **Open Source — GNU Affero General Public License v3.0 (AGPLv3):** Free to use, modify, and distribute for personal, academic, research, and AGPLv3-compliant open-source projects (including full Section 13 network-interaction source disclosure). See [LICENSE](LICENSE).
+- **Commercial License:** Required for closed-source embedding (`DiffusionForge.Core` / `DiffusionForge.App`), proprietary SaaS/hosted endpoints, or enterprise deployment without AGPLv3 source disclosure. See [COMMERCIAL_LICENSE.md](COMMERCIAL_LICENSE.md).
+- **Resell, Marketplace & OEM Commercial License:** Required for commercial redistribution, paid/metered AI agent skill marketplace listings, white-label SaaS portals, or commercial OEM bundles. See [RESELL_COMMERCIAL_LICENSE.md](RESELL_COMMERCIAL_LICENSE.md).
+
+**Your trained models, datasets, captions, and generated images remain 100% yours** under any license you choose. Runtime tool notices are listed in [NOTICE](NOTICE). Contribution and CLA terms are in [CONTRIBUTING.md](CONTRIBUTING.md). Security architecture & reporting details are in [SECURITY.md](SECURITY.md).

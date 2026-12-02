@@ -1,0 +1,33 @@
+<Project>
+  <PropertyGroup>
+    <Product>Diffusion Forge</Product>
+    <Authors>Daniel Elliott</Authors>
+    <Company>Barrer Software</Company>
+    <Copyright>Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved.</Copyright>
+    <Version>0.1.0</Version>
+    <AssemblyVersion>0.1.0.0</AssemblyVersion>
+    <FileVersion>0.1.0.0</FileVersion>
+    <InformationalVersion>0.1.0</InformationalVersion>
+    <RepositoryUrl>https://github.com/ssfdre38/diffusion-forge</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageProjectUrl>https://github.com/ssfdre38/diffusion-forge</PackageProjectUrl>
+    <Description>Zero-dependency .NET 10 From-Scratch Image Model Studio: dataset curation/sharding, Vision captioning, Clean-Room KL-VAE + Tokenizer/Text Transformer + Rectified Flow DiT training, live generation, and SafeTensors/GGUF packaging.</Description>
+    <Deterministic>true</Deterministic>
+    <Features>strict</Features>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <AssemblyMetadata Include="SPDX-License-Identifier" Value="AGPL-3.0-only OR LicenseRef-DiffusionForge-Commercial" />
+    <AssemblyMetadata Include="LicenseUrl" Value="https://github.com/ssfdre38/diffusion-forge/blob/main/LICENSE" />
+    <AssemblyMetadata Include="CommercialLicenseUrl" Value="https://github.com/ssfdre38/diffusion-forge/blob/main/COMMERCIAL_LICENSE.md" />
+    <AssemblyMetadata Include="ResellLicenseUrl" Value="https://github.com/ssfdre38/diffusion-forge/blob/main/RESELL_COMMERCIAL_LICENSE.md" />
+  </ItemGroup>
+
+  <!-- Ensure every compiled/published binary distribution ships mandatory AGPLv3 & Commercial notices -->
+  <ItemGroup Condition="'$(IsPackable)' != 'false'">
+    <None Include="$(MSBuildThisFileDirectory)LICENSE" Link="LICENSE" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" Visible="false" />
+    <None Include="$(MSBuildThisFileDirectory)NOTICE" Link="NOTICE" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" Visible="false" />
+    <None Include="$(MSBuildThisFileDirectory)COMMERCIAL_LICENSE.md" Link="COMMERCIAL_LICENSE.md" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" Visible="false" />
+    <None Include="$(MSBuildThisFileDirectory)RESELL_COMMERCIAL_LICENSE.md" Link="RESELL_COMMERCIAL_LICENSE.md" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" Visible="false" />
+  </ItemGroup>
+</Project>

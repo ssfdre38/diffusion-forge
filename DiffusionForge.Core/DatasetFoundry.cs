@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved.
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-DiffusionForge-Commercial
+
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Security.Cryptography;

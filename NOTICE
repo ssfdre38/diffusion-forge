@@ -1,0 +1,29 @@
+Diffusion Forge (diffusion-forge)
+Copyright (C) 2026 Daniel Elliott / Barrer Software
+
+This software is multi-licensed under:
+- GNU Affero General Public License v3.0 (AGPLv3, see LICENSE)
+- Diffusion Forge Commercial License (see COMMERCIAL_LICENSE.md)
+- Diffusion Forge Resell, Marketplace & OEM Commercial License (see RESELL_COMMERCIAL_LICENSE.md)
+
+===============================================================================
+Third-Party Notices & Runtime Tool Separation
+===============================================================================
+
+1. Zero-NuGet .NET 10 Core
+   DiffusionForge.Core, DiffusionForge.App, DiffusionForge.Tests, and
+   DiffusionForge.Launcher are implemented using only the .NET 10 Base Class
+   Library / WPF SDK with zero bundled third-party NuGet dependencies in the
+   repository source tree.
+
+2. Optional External Runtime Tools (not redistributed in source tree)
+   Depending on user-invoked commands, Diffusion Forge may orchestrate or
+   generate scripts targeting external third-party packages or services
+   installed or configured separately by the end user, each governed by its
+   own upstream license:
+   - PyTorch, torchvision, safetensors, and Pillow (Clean-Room local training & generation)
+   - Hugging Face Diffusers, Transformers, SentencePiece & OpenXLA torch_xla
+     (optional Hybrid Open-Latent and Cloud TPU training modes)
+   - haven-server / Ollama / OpenAI-compatible Vision LLM endpoints
+     (optional user-configured local/remote image captioning)
+   - Google Cloud SDK / gsutil (optional Cloud TPU provisioning & GCS shard sync)

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved.
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-DiffusionForge-Commercial
+
 using System.Globalization;
 using System.Text.Json;
 
@@ -167,6 +170,8 @@ public static class ScratchDitEmitter
     private static string BuildModelVaePy(ScratchDitProfile p) =>
         $$"""
         #!/usr/bin/env python3
+        # Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved.
+        # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-DiffusionForge-Commercial
         '''Diffusion Forge — Clean-Room Convolutional KL-VAE (Zero Pretrained Dependencies)
         Trains directly on your images to compress RGB pixels into a smooth continuous latent space
         for Rectified Flow DiT generation.
@@ -311,6 +316,8 @@ public static class ScratchDitEmitter
 
         return $$"""
             #!/usr/bin/env python3
+            # Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved.
+            # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-DiffusionForge-Commercial
             '''Diffusion Forge — Clean-Room KL-VAE From-Scratch Trainer
             Trains your own image AutoencoderKL directly from WebDataset .tar shards or raw training images,
             saves live Original-vs-Reconstruction PNG grids, and calibrates empirical latent scaling_factor.
@@ -512,6 +519,8 @@ public static class ScratchDitEmitter
     private static string BuildModelTextPy(ScratchDitProfile p) =>
         $$"""
         #!/usr/bin/env python3
+        # Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved.
+        # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-DiffusionForge-Commercial
         '''Diffusion Forge — Clean-Room Dataset-Trained Tokenizer & Text Transformer
         Zero pretrained weights or external tokenizers required: builds a clean vocabulary directly from
         your training captions and trains a lightweight Transformer encoder jointly with your DiT.
@@ -648,6 +657,8 @@ public static class ScratchDitEmitter
     private static string BuildModelDitPy(ScratchDitProfile p) =>
         $$"""
         #!/usr/bin/env python3
+        # Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved.
+        # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-DiffusionForge-Commercial
         '''Diffusion Forge — Clean-Room Rectified Flow Latent DiT (HavenDiT)
         Preset      : {{p.Preset}} (Depth={{p.Depth}}, Hidden={{p.HiddenDim}}, Heads={{p.NumHeads}}, SwiGLU={{p.SwiGluHiddenDim}})
         Latent / TE : {{p.LatentChannels}}-ch VAE | {{p.TextConditionDim}}-dim Text Conditioning
@@ -974,6 +985,8 @@ public static class ScratchDitEmitter
         string teFamily = p.TextEncoderKind == FoundryTextEncoderKind.ClipL ? "clip" : "t5";
         return $$"""
             #!/usr/bin/env python3
+            # Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved.
+            # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-DiffusionForge-Commercial
             '''Diffusion Forge — Hybrid Latent & Text Pre-Cacher
             Streams POSIX WebDataset .tar shards through a frozen open VAE + T5/CLIP text encoder into
             packed BF16 .pt latent shards for ultra-fast GPU or Cloud TPU v5e/v6e from-scratch DiT training.
@@ -1122,6 +1135,8 @@ public static class ScratchDitEmitter
 
         return $$"""
             #!/usr/bin/env python3
+            # Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved.
+            # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-DiffusionForge-Commercial
             '''Diffusion Forge — From-Scratch Rectified Flow DiT Trainer
             Supports:
               1. 100% Clean-Room Mode: loads your freshly trained CleanRoomVAE (.safetensors), builds your
@@ -1532,6 +1547,8 @@ public static class ScratchDitEmitter
     private static string BuildGeneratePy(ScratchDitProfile p) =>
         $$"""
         #!/usr/bin/env python3
+        # Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved.
+        # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-DiffusionForge-Commercial
         '''Diffusion Forge — Standalone From-Scratch Image Generator
         Loads your newly trained HavenDiT (+ CleanRoomVAE & CleanRoomTextEncoder, or Hybrid VAE/T5)
         and synthesizes new PNG images from text prompts via Rectified Flow Euler ODE sampling.
