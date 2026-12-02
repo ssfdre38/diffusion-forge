@@ -1,6 +1,8 @@
 // Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved.
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-DiffusionForge-Commercial
 
+using System.Collections.ObjectModel;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Text;
@@ -19,11 +21,16 @@ namespace DiffusionForge.App;
 public partial class MainWindow : Window
 {
     private sealed record TensorGridRow(string Component, string Dtype, string ShapeText, string Name);
+    private sealed record PreviewThumbItem(string FilePath, string Label, BitmapImage Thumbnail);
 
     private readonly bool _isLoaded;
     private readonly string _defaultProjectsRoot;
     private readonly List<double> _lossHistory = new();
+    private readonly ObservableCollection<PreviewThumbItem> _datasetThumbs = new();
+    private readonly ObservableCollection<PreviewThumbItem> _genHistory = new();
+    private List<TensorGridRow> _allTensors = new();
     private CancellationTokenSource? _trainCts;
+    private CancellationTokenSource? _thumbCts;
 
     public MainWindow()
     {
@@ -34,8 +41,17 @@ public partial class MainWindow : Window
         string defaultDir = Path.Combine(_defaultProjectsRoot, "my_image_model");
         ProjectDirBox.Text = defaultDir;
         SyncProjectPaths(defaultDir, "my_image_model");
+
+        ThumbStrip.ItemsSource = _datasetThumbs;
+        GenHistoryStrip.ItemsSource = _genHistory;
         _isLoaded = true;
         RefreshBlueprintPreview();
+        RefreshCheckpointsList();
+    }
+
+    private async void Window_Loaded(object sender, RoutedEventArgs e)
+    {
+        await ProbeEnvQuietAsync();
     }
 
     private void TitleBar_MouseDown(object sender, MouseButtonEventArgs e)
@@ -52,6 +68,7 @@ public partial class MainWindow : Window
     private void Close_Click(object sender, RoutedEventArgs e)
     {
         _trainCts?.Cancel();
+        _thumbCts?.Cancel();
         Close();
     }
 
@@ -63,6 +80,13 @@ public partial class MainWindow : Window
         RootFrameBorder.CornerRadius = WindowState == WindowState.Maximized ? new CornerRadius(0) : new CornerRadius(8);
     }
 
+    private void SetStatus(string text, string hexColor = "#10B981")
+    {
+        StatusText.Text = text;
+        if (ColorConverter.ConvertFromString(hexColor) is Color c)
+            StatusDot.Fill = new SolidColorBrush(c);
+    }
+
     private void NavChanged(object sender, RoutedEventArgs e)
     {
         if (!_isLoaded) return;
@@ -71,7 +95,12 @@ public partial class MainWindow : Window
         TabTrain.Visibility = NavTrain.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
         TabGenerate.Visibility = NavGenerate.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
         TabPackage.Visibility = NavPackage.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+
+        if (NavGenerate.IsChecked == true) RefreshCheckpointsList();
     }
+
+    private void GoToImages_Click(object sender, RoutedEventArgs e) => NavImages.IsChecked = true;
+    private void GoToTrain_Click(object sender, RoutedEventArgs e) => NavTrain.IsChecked = true;
 
     private void Window_Drop(object sender, DragEventArgs e)
     {
@@ -90,7 +119,8 @@ public partial class MainWindow : Window
                 {
                     RawImagesDirBox.Text = first;
                     NavImages.IsChecked = true;
-                    StatusText.Text = $"Loaded training images folder: {first}";
+                    _ = LoadDatasetThumbnailsAsync(first);
+                    SetStatus($"Loaded training images folder: {first}", "#06B6D4");
                 }
             }
             else if (File.Exists(first) && (first.EndsWith(".safetensors", StringComparison.OrdinalIgnoreCase) || first.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase)))
@@ -101,23 +131,49 @@ public partial class MainWindow : Window
         }
     }
 
+    private static void OpenFolderInExplorer(string path)
+    {
+        try
+        {
+            Directory.CreateDirectory(path);
+            Process.Start(new ProcessStartInfo("explorer.exe", path) { UseShellExecute = true });
+        }
+        catch { }
+    }
+
+    private void OpenProjectFolder_Click(object sender, RoutedEventArgs e)
+    {
+        string dir = ProjectDirBox.Text.Trim();
+        if (!string.IsNullOrWhiteSpace(dir)) OpenFolderInExplorer(dir);
+    }
+
+    private void OpenOutFolder_Click(object sender, RoutedEventArgs e)
+    {
+        string dir = Path.Combine(ProjectDirBox.Text.Trim(), "out");
+        OpenFolderInExplorer(dir);
+    }
+
+    private void OpenGalleryFolder_Click(object sender, RoutedEventArgs e)
+    {
+        string dir = Path.Combine(ProjectDirBox.Text.Trim(), "out", "generated");
+        OpenFolderInExplorer(dir);
+    }
+
     // ==================== TAB 1: NEW MODEL & SETUP ====================
 
     private ScratchDitProfile BuildCurrentProfile()
     {
-        FoundryMode mode = SetupModeBox.SelectedIndex == 1
+        FoundryMode mode = ModeHybridRadio.IsChecked == true
             ? FoundryMode.HybridOpenLatent
             : FoundryMode.CleanRoomScratch;
 
-        DitPreset preset = SetupPresetBox.SelectedIndex switch
-        {
-            1 => DitPreset.Tiny,
-            2 => DitPreset.Small,
-            3 => DitPreset.Base,
-            4 => DitPreset.Large,
-            5 => DitPreset.Xl,
-            _ => DitPreset.Micro
-        };
+        DitPreset preset =
+            PresetTinyRadio.IsChecked == true ? DitPreset.Tiny :
+            PresetSmallRadio.IsChecked == true ? DitPreset.Small :
+            PresetBaseRadio.IsChecked == true ? DitPreset.Base :
+            PresetLargeRadio.IsChecked == true ? DitPreset.Large :
+            PresetXlRadio.IsChecked == true ? DitPreset.Xl :
+            DitPreset.Micro;
 
         ComputeTarget backend = SetupBackendBox.SelectedIndex == 1
             ? ComputeTarget.CloudTpuXla
@@ -160,9 +216,9 @@ public partial class MainWindow : Window
         SetupKpiFootprint.Text = $"{CheckpointInspector.FormatBytes(est.TrainingStatesBytes)} / {CheckpointInspector.FormatBytes(est.InferenceBf16Bytes)} / {CheckpointInspector.FormatBytes(est.InferenceQ8Bytes)}";
         SetupKpiData.Text = est.RecommendedDatasetGuidance;
 
-        SideModelLbl.Text = $"Model: {profile.ModelName}";
-        SideModeLbl.Text = $"Mode: {(profile.Mode == FoundryMode.CleanRoomScratch ? "100% Clean-Room" : "Hybrid Latent")}";
-        SideParamsLbl.Text = $"Params: {est.TotalOwnedParameters / 1_000_000.0:0.0}M ({profile.Preset})";
+        SideModelLbl.Text = profile.ModelName;
+        SideModeLbl.Text = profile.Mode == FoundryMode.CleanRoomScratch ? "CLEAN-ROOM" : "HYBRID";
+        SideParamsLbl.Text = $"{est.TotalOwnedParameters / 1_000_000.0:0.0}M owned ({profile.Preset})";
 
         SetupPreviewBox.Text = DitBlueprint.FormatReport(profile, est);
     }
@@ -193,25 +249,30 @@ public partial class MainWindow : Window
             var profile = DitBlueprint.LoadProject(dir);
             ProjectNameBox.Text = profile.ModelName;
             ProjectDirBox.Text = profile.ProjectDir;
-            SetupModeBox.SelectedIndex = profile.Mode == FoundryMode.HybridOpenLatent ? 1 : 0;
-            SetupPresetBox.SelectedIndex = profile.Preset switch
-            {
-                DitPreset.Tiny => 1,
-                DitPreset.Small => 2,
-                DitPreset.Base => 3,
-                DitPreset.Large => 4,
-                DitPreset.Xl => 5,
-                _ => 0
-            };
+            ModeCleanRoomRadio.IsChecked = profile.Mode == FoundryMode.CleanRoomScratch;
+            ModeHybridRadio.IsChecked = profile.Mode == FoundryMode.HybridOpenLatent;
+            PresetMicroRadio.IsChecked = profile.Preset == DitPreset.Micro;
+            PresetTinyRadio.IsChecked = profile.Preset == DitPreset.Tiny;
+            PresetSmallRadio.IsChecked = profile.Preset == DitPreset.Small;
+            PresetBaseRadio.IsChecked = profile.Preset == DitPreset.Base;
+            PresetLargeRadio.IsChecked = profile.Preset == DitPreset.Large;
+            PresetXlRadio.IsChecked = profile.Preset == DitPreset.Xl;
             SetupBackendBox.SelectedIndex = profile.Backend == ComputeTarget.CloudTpuXla ? 1 : 0;
-            if (!string.IsNullOrWhiteSpace(profile.RawImagesDir)) RawImagesDirBox.Text = profile.RawImagesDir;
+
+            if (!string.IsNullOrWhiteSpace(profile.RawImagesDir) && Directory.Exists(profile.RawImagesDir))
+            {
+                RawImagesDirBox.Text = profile.RawImagesDir;
+                _ = LoadDatasetThumbnailsAsync(profile.RawImagesDir);
+            }
             SyncProjectPaths(profile.ProjectDir, profile.ModelName);
             RefreshBlueprintPreview();
-            StatusText.Text = $"Opened model project: {profile.ModelName} ({profile.ProjectDir})";
+            RefreshCheckpointsList();
+            SetStatus($"Opened model project: {profile.ModelName} ({profile.ProjectDir})", "#10B981");
         }
         catch (Exception ex)
         {
             SetupPreviewBox.Text = $"Could not open project: {ex.Message}";
+            SetStatus($"Open project failed: {ex.Message}", "#EF4444");
         }
     }
 
@@ -231,40 +292,61 @@ public partial class MainWindow : Window
             var bundle = ScratchDitEmitter.Emit(profile, profile.ProjectDir);
             SyncProjectPaths(bundle.OutputDirectory, bundle.Profile.ModelName);
             SetupPreviewBox.Text =
-                $"Created/Updated Model Project: {bundle.OutputDirectory}\nFiles generated ({bundle.Files.Count}):\n" +
+                $"Created / Updated Model Project: {bundle.OutputDirectory}\nGenerated {bundle.Files.Count} workspace files:\n" +
                 string.Join("\n", bundle.Files.Keys.Select(k => $"  - {k}")) +
                 "\n\n" + DitBlueprint.FormatReport(bundle.Profile, bundle.Estimate);
-            StatusText.Text = $"Model project ready at {bundle.OutputDirectory}. Next: Step 2 (Training Images).";
+            SetStatus($"Model project ready at {bundle.OutputDirectory}. Next: Step 2 (Training Images).", "#10B981");
         }
         catch (Exception ex)
         {
             SetupPreviewBox.Text = $"Project init failed: {ex.Message}";
+            SetStatus($"Project init failed: {ex.Message}", "#EF4444");
         }
+    }
+
+    private async Task ProbeEnvQuietAsync(bool writeToPreview = false)
+    {
+        try
+        {
+            string? dir = Directory.Exists(ProjectDirBox.Text.Trim()) ? ProjectDirBox.Text.Trim() : null;
+            var rep = await FoundryRuntime.ProbeEnvironmentAsync(dir);
+            UpdateEnvBadge(rep);
+            if (writeToPreview)
+            {
+                SetupPreviewBox.Text =
+                    $"ENVIRONMENT DOCTOR\n" +
+                    $"  Python              : {rep.ResolvedPython ?? "(not found)"} ({rep.PythonVersion})\n" +
+                    $"  PyTorch / CUDA      : torch={rep.HasTorch} ({rep.TorchVersion}) | CUDA={rep.CudaAvailable} {rep.GpuName}\n" +
+                    $"  Clean-Room Packages : torchvision={rep.HasTorchvision} | safetensors={rep.HasSafetensors} | pillow={rep.HasPillow}\n" +
+                    $"  Hybrid Packages     : diffusers={rep.HasDiffusers} | transformers={rep.HasTransformers}\n\n" +
+                    $"  {rep.Summary}";
+                SetStatus(rep.Summary, rep.IsCleanRoomReady ? "#10B981" : "#F59E0B");
+            }
+        }
+        catch (Exception ex)
+        {
+            if (writeToPreview) SetupPreviewBox.Text = $"Doctor failed: {ex.Message}";
+        }
+    }
+
+    private void UpdateEnvBadge(FoundryEnvironmentReport rep)
+    {
+        string shortLabel = rep.IsCleanRoomReady
+            ? (rep.CudaAvailable ? $"CUDA Ready ({rep.GpuName})" : $"CPU Ready (PyTorch {rep.TorchVersion})")
+            : (string.IsNullOrWhiteSpace(rep.PythonVersion) ? "Python Not Found" : $"Python {rep.PythonVersion} • Needs .venv");
+        Color dotColor = rep.IsCleanRoomReady
+            ? (rep.CudaAvailable ? Color.FromRgb(16, 185, 129) : Color.FromRgb(6, 182, 212))
+            : Color.FromRgb(245, 158, 11);
+
+        SideEnvLbl.Text = $"Env: {shortLabel}";
+        if (EnvBadgeBtn.Template.FindName("EnvPillTxt", EnvBadgeBtn) is TextBlock tb) tb.Text = shortLabel;
+        if (EnvBadgeBtn.Template.FindName("EnvDot", EnvBadgeBtn) is Ellipse dot) dot.Fill = new SolidColorBrush(dotColor);
     }
 
     private async void RunDoctor_Click(object sender, RoutedEventArgs e)
     {
-        try
-        {
-            StatusText.Text = "Probing local Python / PyTorch / GPU environment...";
-            string? dir = Directory.Exists(ProjectDirBox.Text.Trim()) ? ProjectDirBox.Text.Trim() : null;
-            var rep = await FoundryRuntime.ProbeEnvironmentAsync(dir);
-            SideEnvLbl.Text = rep.IsCleanRoomReady
-                ? (rep.CudaAvailable ? $"Env: GPU ({rep.GpuName})" : "Env: CPU Ready")
-                : "Env: Setup Needed";
-            SetupPreviewBox.Text =
-                $"ENVIRONMENT DOCTOR\n" +
-                $"  Python              : {rep.ResolvedPython ?? "(not found)"} ({rep.PythonVersion})\n" +
-                $"  PyTorch / CUDA      : torch={rep.HasTorch} ({rep.TorchVersion}) | CUDA={rep.CudaAvailable} {rep.GpuName}\n" +
-                $"  Clean-Room Packages : torchvision={rep.HasTorchvision} | safetensors={rep.HasSafetensors} | pillow={rep.HasPillow}\n" +
-                $"  Hybrid Packages     : diffusers={rep.HasDiffusers} | transformers={rep.HasTransformers}\n\n" +
-                $"  {rep.Summary}";
-            StatusText.Text = rep.Summary;
-        }
-        catch (Exception ex)
-        {
-            SetupPreviewBox.Text = $"Doctor failed: {ex.Message}";
-        }
+        SetStatus("Probing local Python / PyTorch / CUDA environment...", "#06B6D4");
+        await ProbeEnvQuietAsync(writeToPreview: true);
     }
 
     private async void SetupVenv_Click(object sender, RoutedEventArgs e)
@@ -279,18 +361,20 @@ public partial class MainWindow : Window
         {
             SetupVenvBtn.IsEnabled = false;
             SetupPreviewBox.Clear();
+            SetStatus($"Setting up isolated project .venv in {dir}...", "#06B6D4");
             var log = new Progress<string>(line =>
             {
                 SetupPreviewBox.AppendText(line + Environment.NewLine);
                 SetupPreviewBox.ScrollToEnd();
             });
             int rc = await FoundryRuntime.BootstrapProjectVenvAsync(dir, null, log);
-            StatusText.Text = rc == 0 ? $"Isolated project .venv ready in {dir}" : $"venv setup exited with code {rc}";
-            if (rc == 0) RunDoctor_Click(sender, e);
+            SetStatus(rc == 0 ? $"Isolated project .venv ready in {dir}" : $"venv setup exited with code {rc}", rc == 0 ? "#10B981" : "#EF4444");
+            if (rc == 0) await ProbeEnvQuietAsync(writeToPreview: true);
         }
         catch (Exception ex)
         {
             SetupPreviewBox.AppendText($"\nError: {ex.Message}\n");
+            SetStatus($"venv setup failed: {ex.Message}", "#EF4444");
         }
         finally
         {
@@ -303,13 +387,59 @@ public partial class MainWindow : Window
     private void BrowseRawImages_Click(object sender, RoutedEventArgs e)
     {
         var dlg = new OpenFolderDialog { Title = "Select Raw Training Images Folder" };
-        if (dlg.ShowDialog() == true) RawImagesDirBox.Text = dlg.FolderName;
+        if (dlg.ShowDialog() == true)
+        {
+            RawImagesDirBox.Text = dlg.FolderName;
+            _ = LoadDatasetThumbnailsAsync(dlg.FolderName);
+        }
     }
 
     private void BrowseShardsDir_Click(object sender, RoutedEventArgs e)
     {
         var dlg = new OpenFolderDialog { Title = "Select Output Shards Folder" };
         if (dlg.ShowDialog() == true) ShardsDirBox.Text = dlg.FolderName;
+    }
+
+    private async Task LoadDatasetThumbnailsAsync(string dir)
+    {
+        _thumbCts?.Cancel();
+        _thumbCts = new CancellationTokenSource();
+        var token = _thumbCts.Token;
+
+        _datasetThumbs.Clear();
+        ThumbEmptyHint.Visibility = Visibility.Visible;
+        if (!Directory.Exists(dir)) return;
+
+        try
+        {
+            var (totalCount, loaded) = await Task.Run(() =>
+            {
+                string[] all = Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories)
+                    .Where(f => Path.GetExtension(f).ToLowerInvariant() is ".png" or ".jpg" or ".jpeg" or ".webp" or ".bmp")
+                    .Take(50000)
+                    .ToArray();
+
+                var items = new List<PreviewThumbItem>();
+                foreach (string f in all.Take(20))
+                {
+                    if (token.IsCancellationRequested) break;
+                    try
+                    {
+                        var bmp = LoadThumbnailUnlocked(f, 96);
+                        items.Add(new PreviewThumbItem(f, Path.GetFileName(f), bmp));
+                    }
+                    catch { }
+                }
+                return (all.Length, items);
+            }, token);
+
+            if (token.IsCancellationRequested) return;
+            foreach (var item in loaded) _datasetThumbs.Add(item);
+            ThumbEmptyHint.Visibility = loaded.Count > 0 ? Visibility.Collapsed : Visibility.Visible;
+            ImagesCountBadge.Text = totalCount > 0 ? $"Found {totalCount:N0} images (previewing {loaded.Count})" : "No images found";
+            SideShardsLbl.Text = $"Images: {totalCount:N0} in raw folder";
+        }
+        catch (OperationCanceledException) { }
     }
 
     private async void FallbackCaptions_Click(object sender, RoutedEventArgs e)
@@ -324,7 +454,7 @@ public partial class MainWindow : Window
         {
             var (written, skipped) = await DatasetFoundry.GenerateFallbackCaptionsAsync(rawDir, overwriteExisting: false);
             ImagesLogBox.AppendText($"[Captions] Auto-generated {written:N0} filename/folder .txt captions (skipped {skipped:N0} existing).\n");
-            StatusText.Text = $"Generated {written:N0} fallback captions cleanly.";
+            SetStatus($"Generated {written:N0} filename captions cleanly.", "#10B981");
         }
         catch (Exception ex)
         {
@@ -353,10 +483,11 @@ public partial class MainWindow : Window
 
             RunCurateBtn.IsEnabled = false;
             ImagesLogBox.Clear();
+            SetStatus("Auditing & packing training images into POSIX .tar shards...", "#06B6D4");
             var progress = new Progress<string>(msg =>
             {
-                StatusText.Text = msg;
                 ImagesLogBox.AppendText(msg + Environment.NewLine);
+                ImagesLogBox.ScrollToEnd();
             });
 
             var summary = await DatasetFoundry.CurateAndShardAsync(new DatasetFoundryOptions
@@ -372,11 +503,13 @@ public partial class MainWindow : Window
 
             ImagesLogBox.AppendText($"\nSHARDING COMPLETE: {summary.KeptSamples:N0} / {summary.TotalFilesScanned:N0} kept ({summary.CaptionedSamples:N0} captioned) -> {summary.Shards.Count:N0} POSIX .tar shards ({CheckpointInspector.FormatBytes(summary.TotalPackedBytes)})\n");
             ImagesLogBox.AppendText($"Rejected: corrupt={summary.RejectedCorrupt}, animated={summary.RejectedAnimatedOrUnsupported}, lowRes={summary.RejectedLowRes}, aspect={summary.RejectedExtremeAspect}, dupes={summary.RejectedDuplicates}, noCap={summary.RejectedMissingCaption}\n");
-            StatusText.Text = $"Packed {summary.KeptSamples:N0} training images into {summary.Shards.Count:N0} shards. Next: Step 3 (Train).";
+            SideShardsLbl.Text = $"Shards: {summary.KeptSamples:N0} imgs ({summary.Shards.Count} .tar)";
+            SetStatus($"Packed {summary.KeptSamples:N0} training images into {summary.Shards.Count:N0} shards. Next: Step 3 (Train).", "#10B981");
         }
         catch (Exception ex)
         {
             ImagesLogBox.AppendText($"\nError: {ex.Message}\n");
+            SetStatus($"Sharding failed: {ex.Message}", "#EF4444");
         }
         finally
         {
@@ -413,12 +546,15 @@ public partial class MainWindow : Window
         if (dlg.ShowDialog() != true) return;
         try
         {
+            SetStatus($"Captioning preview {Path.GetFileName(dlg.FileName)}...", "#06B6D4");
             var prev = await VisionShardCaptioner.TestSingleImageAsync(dlg.FileName, BuildCaptionOptions());
             ImagesLogBox.Text = $"Vision Preview ({prev.ResolvedModel} | {prev.ElapsedMs} ms):\n\n{prev.CleanedCaption}";
+            SetStatus($"Preview caption finished in {prev.ElapsedMs} ms.", "#10B981");
         }
         catch (Exception ex)
         {
             ImagesLogBox.Text = $"Preview failed: {ex.Message}";
+            SetStatus($"Preview failed: {ex.Message}", "#EF4444");
         }
     }
 
@@ -433,13 +569,20 @@ public partial class MainWindow : Window
         try
         {
             RunCaptionBtn.IsEnabled = false;
-            var progress = new Progress<string>(msg => ImagesLogBox.AppendText(msg + Environment.NewLine));
+            SetStatus("Running Vision LLM batch captioning...", "#06B6D4");
+            var progress = new Progress<string>(msg =>
+            {
+                ImagesLogBox.AppendText(msg + Environment.NewLine);
+                ImagesLogBox.ScrollToEnd();
+            });
             var summary = await VisionShardCaptioner.CaptionDirectoryAsync(rawDir, BuildCaptionOptions(), progress);
             ImagesLogBox.AppendText($"\nVision Captioning Done ({summary.ResolvedModel}): written={summary.Captioned:N0}, skipped={summary.SkippedExisting:N0}, refused={summary.SkippedRefusals:N0}, failed={summary.Failed:N0}\n");
+            SetStatus($"Captioned {summary.Captioned:N0} images cleanly.", "#10B981");
         }
         catch (Exception ex)
         {
             ImagesLogBox.AppendText($"\nError: {ex.Message}\n");
+            SetStatus($"Captioning failed: {ex.Message}", "#EF4444");
         }
         finally
         {
@@ -475,6 +618,7 @@ public partial class MainWindow : Window
         StartTrainBtn.IsEnabled = false;
         StopTrainBtn.IsEnabled = true;
         _trainCts = new CancellationTokenSource();
+        SetStatus($"Training ({phase}) in progress...", "#06B6D4");
 
         var log = new Progress<string>(line =>
         {
@@ -497,19 +641,20 @@ public partial class MainWindow : Window
                 ValidationPrompt = string.IsNullOrWhiteSpace(TrainValPromptBox.Text) ? null : TrainValPromptBox.Text.Trim()
             }, log, telemetry, _trainCts.Token);
 
-            StatusText.Text = rc == 0
+            RefreshCheckpointsList();
+            SetStatus(rc == 0
                 ? "Training complete! Jump to Step 4 (Generate & Test) or Step 5 (Package & Export)."
-                : $"Training stopped with exit code {rc}.";
+                : $"Training exited with code {rc}.", rc == 0 ? "#10B981" : "#F59E0B");
         }
         catch (OperationCanceledException)
         {
             TrainLogBox.AppendText("\n[Train] Stopped by user.\n");
-            StatusText.Text = "Training stopped by user.";
+            SetStatus("Training stopped by user.", "#F59E0B");
         }
         catch (Exception ex)
         {
             TrainLogBox.AppendText($"\n[Train Error] {ex.Message}\n");
-            StatusText.Text = $"Training failed: {ex.Message}";
+            SetStatus($"Training failed: {ex.Message}", "#EF4444");
         }
         finally
         {
@@ -543,6 +688,7 @@ public partial class MainWindow : Window
             if (!string.IsNullOrWhiteSpace(ev.SampleImagePath) && File.Exists(ev.SampleImagePath))
             {
                 TrainSampleImage.Source = LoadBitmapUnlocked(ev.SampleImagePath);
+                TrainSampleEmptyHint.Visibility = Visibility.Collapsed;
                 SamplePreviewTitle.Text = $"LIVE SAMPLE — {tag} STEP {ev.Step:N0}";
             }
         }
@@ -560,31 +706,94 @@ public partial class MainWindow : Window
         LossChartCanvas.Children.Clear();
         double w = LossChartCanvas.ActualWidth;
         double h = LossChartCanvas.ActualHeight;
-        if (w < 20 || h < 20 || _lossHistory.Count < 2) return;
+        if (w < 30 || h < 24) return;
+
+        // Subtle horizontal gridlines
+        for (int g = 1; g <= 3; g++)
+        {
+            double gy = h * g / 4.0;
+            LossChartCanvas.Children.Add(new Line
+            {
+                X1 = 0, X2 = w, Y1 = gy, Y2 = gy,
+                Stroke = new SolidColorBrush(Color.FromRgb(26, 33, 48)),
+                StrokeThickness = 1
+            });
+        }
+
+        if (_lossHistory.Count < 2)
+        {
+            LossRangeLbl.Text = "Waiting for telemetry...";
+            return;
+        }
 
         double min = _lossHistory.Min();
         double max = _lossHistory.Max();
         double span = Math.Max(1e-6, max - min);
+        LossRangeLbl.Text = $"min {min:0.0000} • max {max:0.0000} • latest {_lossHistory[^1]:0.0000}";
 
         var line = new Polyline
         {
             Stroke = new SolidColorBrush(Color.FromRgb(6, 182, 212)),
-            StrokeThickness = 2.0
+            StrokeThickness = 2.0,
+            StrokeLineJoin = PenLineJoin.Round
         };
+        var area = new Polygon
+        {
+            Fill = new LinearGradientBrush(
+                Color.FromArgb(80, 6, 182, 212),
+                Color.FromArgb(5, 139, 92, 246),
+                new Point(0, 0), new Point(0, 1))
+        };
+
+        area.Points.Add(new Point(8, h - 6));
         for (int i = 0; i < _lossHistory.Count; i++)
         {
             double x = 8 + (w - 16) * i / (_lossHistory.Count - 1);
             double y = (h - 10) - (h - 20) * ((_lossHistory[i] - min) / span);
-            line.Points.Add(new Point(x, y));
+            var pt = new Point(x, y);
+            line.Points.Add(pt);
+            area.Points.Add(pt);
         }
+        area.Points.Add(new Point(w - 8, h - 6));
+
+        LossChartCanvas.Children.Add(area);
         LossChartCanvas.Children.Add(line);
     }
 
     // ==================== TAB 4: GENERATE & TEST ====================
 
+    private void RefreshCheckpoints_Click(object sender, RoutedEventArgs e) => RefreshCheckpointsList();
+
+    private void RefreshCheckpointsList()
+    {
+        string outDir = Path.Combine(ProjectDirBox.Text.Trim(), "out");
+        var items = new List<string> { "(Auto — Latest Trained DiT)" };
+        if (Directory.Exists(outDir))
+        {
+            var found = Directory.EnumerateFiles(outDir, "*.safetensors", SearchOption.AllDirectories)
+                .Where(f => (f.EndsWith("_ema.safetensors", StringComparison.OrdinalIgnoreCase) && !f.EndsWith("_text_ema.safetensors", StringComparison.OrdinalIgnoreCase))
+                            || f.EndsWith("_bundle.safetensors", StringComparison.OrdinalIgnoreCase))
+                .OrderByDescending(File.GetLastWriteTimeUtc)
+                .Select(f => Path.GetRelativePath(outDir, f));
+            items.AddRange(found);
+        }
+        GenCheckpointBox.ItemsSource = items;
+        GenCheckpointBox.SelectedIndex = 0;
+    }
+
     private void RandomSeed_Click(object sender, RoutedEventArgs e)
     {
         GenSeedBox.Text = Random.Shared.Next(1, 999999).ToString(CultureInfo.InvariantCulture);
+    }
+
+    private void HistoryThumb_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button btn && btn.Tag is string path && File.Exists(path))
+        {
+            GeneratedPreviewImage.Source = LoadBitmapUnlocked(path);
+            GenEmptyHint.Visibility = Visibility.Collapsed;
+            SetStatus($"Viewing generated image: {Path.GetFileName(path)}", "#06B6D4");
+        }
     }
 
     private async void RunGenerate_Click(object sender, RoutedEventArgs e)
@@ -598,15 +807,26 @@ public partial class MainWindow : Window
         int seed = int.TryParse(GenSeedBox.Text, CultureInfo.InvariantCulture, out int sd) ? sd : 42;
         int res = int.TryParse(GenResBox.Text, CultureInfo.InvariantCulture, out int rs) ? rs : 0;
 
+        string? selectedCkpt = GenCheckpointBox.SelectedIndex > 0 && GenCheckpointBox.SelectedItem is string rel
+            ? Path.Combine(projDir, "out", rel)
+            : null;
+
         try
         {
             RunGenerateBtn.IsEnabled = false;
             GenLogBox.Clear();
-            var log = new Progress<string>(line => GenLogBox.AppendText(line + Environment.NewLine));
+            SetStatus($"Generating image (steps={steps}, cfg={cfg:0.0}, seed={seed})...", "#8B5CF6");
+            var log = new Progress<string>(line =>
+            {
+                GenLogBox.AppendText(line + Environment.NewLine);
+                GenLogBox.ScrollToEnd();
+            });
             string imgPath = await FoundryRuntime.RunGenerateAsync(new GenerateImageOptions
             {
                 ProjectDirectory = projDir,
                 Prompt = prompt,
+                NegativePrompt = GenNegativeBox.Text.Trim(),
+                DitCheckpointPath = selectedCkpt,
                 Steps = steps,
                 CfgScale = cfg,
                 Seed = seed,
@@ -616,13 +836,16 @@ public partial class MainWindow : Window
             if (File.Exists(imgPath))
             {
                 GeneratedPreviewImage.Source = LoadBitmapUnlocked(imgPath);
-                StatusText.Text = $"Generated image -> {imgPath}";
+                GenEmptyHint.Visibility = Visibility.Collapsed;
+                _genHistory.Insert(0, new PreviewThumbItem(imgPath, $"seed={seed} | {prompt}", LoadThumbnailUnlocked(imgPath, 80)));
+                GenHistoryStripPanel.Visibility = Visibility.Visible;
+                SetStatus($"Generated image -> {imgPath}", "#10B981");
             }
         }
         catch (Exception ex)
         {
             GenLogBox.AppendText($"\nError: {ex.Message}\n");
-            StatusText.Text = $"Generation failed: {ex.Message}";
+            SetStatus($"Generation failed: {ex.Message}", "#EF4444");
         }
         finally
         {
@@ -643,7 +866,8 @@ public partial class MainWindow : Window
             GgufQuantType qt = PkgQuantBox.SelectedIndex switch { 1 => GgufQuantType.BF16, 2 => GgufQuantType.F16, 3 => GgufQuantType.F32, _ => GgufQuantType.Q8_0 };
 
             RunPackageBtn.IsEnabled = false;
-            var progress = new Progress<string>(msg => StatusText.Text = msg);
+            SetStatus("Packaging brand-new model into portable SafeTensors / GGUF...", "#06B6D4");
+            var progress = new Progress<string>(msg => SetStatus(msg, "#06B6D4"));
             var summary = await Task.Run(() => ModelPackager.PackageProject(new ModelPackageOptions
             {
                 ProjectDirectory = projDir,
@@ -658,12 +882,13 @@ public partial class MainWindow : Window
                 $"\n\nPACKAGED SUCCESSFULLY:\n  Bundle : {summary.SafeTensorsPath} ({CheckpointInspector.FormatBytes(summary.SafeTensorsBytes)})\n" +
                 $"  DiT={summary.IncludedDit} | VAE={summary.IncludedVae} | Text={summary.IncludedTextEncoder} | Tokenizer={summary.EmbeddedTokenizer}\n" +
                 (summary.GgufExport is not null ? $"  GGUF   : {summary.GgufExport.OutputPath} ({summary.GgufExport.EffectiveQuant}, {CheckpointInspector.FormatBytes(summary.GgufExport.OutputFileBytes)})\n" : ""));
-            StatusText.Text = $"Packaged brand-new model cleanly -> {Path.GetFileName(summary.SafeTensorsPath)}";
+            RefreshCheckpointsList();
+            SetStatus($"Packaged brand-new model cleanly -> {Path.GetFileName(summary.SafeTensorsPath)}", "#10B981");
         }
         catch (Exception ex)
         {
             PkgSummaryBox.Text = $"Package failed: {ex.Message}";
-            StatusText.Text = $"Package failed: {ex.Message}";
+            SetStatus($"Package failed: {ex.Message}", "#EF4444");
         }
         finally
         {
@@ -691,14 +916,28 @@ public partial class MainWindow : Window
             foreach (var c in rep.ComponentBreakdown)
                 sb.AppendLine($"  {c.Component,-12} {c.TensorCount,4:N0} tensors  {CheckpointInspector.FormatBytes(c.TotalBytes),9} [{c.PrimaryDtype}]");
             PkgSummaryBox.Text = sb.ToString();
-            TensorGrid.ItemsSource = rep.Tensors
+
+            _allTensors = rep.Tensors
                 .Select(t => new TensorGridRow(t.Component.ToString(), t.Dtype, $"[{string.Join(", ", t.Shape)}]", t.Name))
                 .ToList();
+            ApplyTensorFilter();
+            SetStatus($"Inspected {Path.GetFileName(path)} ({rep.TensorCount:N0} tensors).", "#10B981");
         }
         catch (Exception ex)
         {
             PkgSummaryBox.Text = $"Inspect failed: {ex.Message}";
+            SetStatus($"Inspect failed: {ex.Message}", "#EF4444");
         }
+    }
+
+    private void TensorFilter_Changed(object sender, TextChangedEventArgs e) => ApplyTensorFilter();
+
+    private void ApplyTensorFilter()
+    {
+        string q = TensorFilterBox.Text.Trim();
+        TensorGrid.ItemsSource = string.IsNullOrEmpty(q)
+            ? _allTensors
+            : _allTensors.Where(t => t.Name.Contains(q, StringComparison.OrdinalIgnoreCase) || t.Component.Contains(q, StringComparison.OrdinalIgnoreCase)).ToList();
     }
 
     private static BitmapImage LoadBitmapUnlocked(string filePath)
@@ -707,6 +946,18 @@ public partial class MainWindow : Window
         bmp.BeginInit();
         bmp.CacheOption = BitmapCacheOption.OnLoad;
         bmp.CreateOptions = BitmapCreateOptions.IgnoreImageCache;
+        bmp.UriSource = new Uri(Path.GetFullPath(filePath), UriKind.Absolute);
+        bmp.EndInit();
+        bmp.Freeze();
+        return bmp;
+    }
+
+    private static BitmapImage LoadThumbnailUnlocked(string filePath, int decodeWidth)
+    {
+        var bmp = new BitmapImage();
+        bmp.BeginInit();
+        bmp.CacheOption = BitmapCacheOption.OnLoad;
+        bmp.DecodePixelWidth = decodeWidth;
         bmp.UriSource = new Uri(Path.GetFullPath(filePath), UriKind.Absolute);
         bmp.EndInit();
         bmp.Freeze();

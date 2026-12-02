@@ -384,7 +384,21 @@ public static class FoundryRuntime
             "--seed", options.Seed.ToString(CultureInfo.InvariantCulture)
         };
         if (!string.IsNullOrWhiteSpace(options.NegativePrompt)) { args.Add("--negative"); args.Add(options.NegativePrompt); }
-        if (!string.IsNullOrWhiteSpace(options.DitCheckpointPath)) { args.Add("--dit-path"); args.Add(options.DitCheckpointPath); }
+        if (!string.IsNullOrWhiteSpace(options.DitCheckpointPath))
+        {
+            bool isBundle = options.DitCheckpointPath.EndsWith("_bundle.safetensors", StringComparison.OrdinalIgnoreCase);
+            if (!isBundle && File.Exists(options.DitCheckpointPath))
+            {
+                try
+                {
+                    var rep = CheckpointInspector.Inspect(options.DitCheckpointPath);
+                    isBundle = rep.DetectedArchitecture == DiffusionArch.HavenBundle;
+                }
+                catch { }
+            }
+            args.Add(isBundle ? "--bundle" : "--dit-path");
+            args.Add(options.DitCheckpointPath);
+        }
         if (options.Resolution > 0) { args.Add("--resolution"); args.Add(options.Resolution.ToString(CultureInfo.InvariantCulture)); }
 
         int rc = await RunProcessStreamingAsync(py, args, dir, log, null, ct).ConfigureAwait(false);
