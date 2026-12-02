@@ -3,7 +3,7 @@ using System.Text.Json;
 
 namespace DiffusionForge.Core;
 
-/// <summary>Headless CLI entrypoint for inspecting, curating, captioning, designing, merging, baking LoRAs, exporting GGUF, and emitting training jobs.</summary>
+/// <summary>Headless CLI for creating, curating, training, sampling, inspecting, and packaging brand-new image models from scratch.</summary>
 public static class Program
 {
     public static int Main(string[] args)
@@ -21,17 +21,17 @@ public static class Program
         {
             return cmd switch
             {
-                "inspect" => RunInspect(rest),
-                "forge" => RunForge(rest),
-                "merge" => RunMerge(rest),
-                "bake-lora" => RunBakeLora(rest),
-                "export-gguf" => RunExportGguf(rest),
-                "emit" => RunEmit(rest),
+                "init" => RunInit(rest),
+                "blueprint" => RunBlueprint(rest),
+                "doctor" => RunDoctorAsync(rest).GetAwaiter().GetResult(),
+                "setup-venv" => RunSetupVenvAsync(rest).GetAwaiter().GetResult(),
                 "curate" => RunCurateAsync(rest).GetAwaiter().GetResult(),
                 "caption" => RunCaptionAsync(rest).GetAwaiter().GetResult(),
-                "blueprint" => RunBlueprint(rest),
-                "emit-scratch" => RunEmitScratch(rest),
-                "haven-check" => RunHavenCheckAsync(rest).GetAwaiter().GetResult(),
+                "train" => RunTrainAsync(rest).GetAwaiter().GetResult(),
+                "generate" => RunGenerateAsync(rest).GetAwaiter().GetResult(),
+                "package" => RunPackage(rest),
+                "inspect" => RunInspect(rest),
+                "export-gguf" => RunExportGguf(rest),
                 _ => UnknownCommand(cmd)
             };
         }
@@ -42,204 +42,74 @@ public static class Program
         }
     }
 
-    private static int RunInspect(string[] args)
+    private static int RunInit(string[] args)
     {
         if (args.Length < 1)
         {
-            Console.Error.WriteLine("Usage: diffusion-forge inspect <checkpoint.safetensors|model.gguf> [--json]");
+            Console.Error.WriteLine("Usage: diffusion-forge init <project_dir> [--name my_model] [--mode clean-room|hybrid] [--preset micro|tiny|s|b|l|xl] [--backend local|tpu] [--images <raw_dir>] [--tpu-type v6e-4]");
             return 2;
         }
 
-        var rep = CheckpointInspector.Inspect(args[0]);
-        if (HasFlag(args, "--json"))
+        string projectDir = Path.GetFullPath(args[0]);
+        var profile = ParseScratchProfile(args.Skip(1).ToArray()) with
         {
-            Console.WriteLine(JsonSerializer.Serialize(new
-            {
-                rep.FilePath,
-                rep.Format,
-                rep.DetectedArchitecture,
-                rep.DetectedPrediction,
-                rep.TensorCount,
-                rep.TotalParameters,
-                rep.TotalTensorBytes,
-                rep.EmaBytes,
-                rep.HasVae,
-                rep.HasTextEncoder,
-                rep.HasBackbone,
-                rep.DtypeCounts,
-                rep.ComponentBreakdown,
-                rep.Warnings
-            }, new JsonSerializerOptions { WriteIndented = true }));
-            return 0;
-        }
-
-        Console.WriteLine($"Diffusion Forge Checkpoint Audit: {rep.FilePath}");
-        Console.WriteLine($"  Format / Arch       : {rep.Format} (v{rep.FormatVersion}) | {rep.DetectedArchitecture} | Pred: {rep.DetectedPrediction}");
-        Console.WriteLine($"  Tensors / Params    : {rep.TensorCount:N0} tensors | {rep.TotalParameters:N0} params ({CheckpointInspector.FormatBytes(rep.FileSizeBytes)})");
-        Console.WriteLine($"  Embedded Components : Backbone={rep.HasBackbone} | VAE={rep.HasVae} | TextEncoder={rep.HasTextEncoder} | EMA Bloat={CheckpointInspector.FormatBytes(rep.EmaBytes)}");
-        foreach (var comp in rep.ComponentBreakdown)
-        {
-            Console.WriteLine($"    - {comp.Component,-13} {comp.TensorCount,5:N0} tensors | {CheckpointInspector.FormatBytes(comp.TotalBytes),9} | primary {comp.PrimaryDtype}");
-        }
-        foreach (string w in rep.Warnings)
-        {
-            Console.WriteLine($"  [WARN] {w}");
-        }
-        return 0;
-    }
-
-    private static int RunForge(string[] args)
-    {
-        if (args.Length < 2)
-        {
-            Console.Error.WriteLine("Usage: diffusion-forge forge <in.safetensors> <out.safetensors> [--precision preserve|fp16|bf16|fp32] [--keep-ema] [--keep-vae-fp32] [--swap-vae vae.safetensors] [--name title]");
-            return 2;
-        }
-
-        ScalarPrecision prec = ParsePrecision(GetStringArg(args, "--precision", "bf16"));
-        var summary = CheckpointBuilder.Forge(new CheckpointForgeRecipe
-        {
-            PrimaryCheckpointPath = args[0],
-            OutputPath = args[1],
-            TargetPrecision = prec,
-            PruneEmaWeights = !HasFlag(args, "--keep-ema"),
-            KeepVaeFp32 = !HasFlag(args, "--no-vae-fp32"),
-            KeepNormsFp32 = HasFlag(args, "--norms-fp32"),
-            SwapVaePath = GetStringArgOrNull(args, "--swap-vae"),
-            SwapClipLPath = GetStringArgOrNull(args, "--swap-clip"),
-            CheckpointName = GetStringArgOrNull(args, "--name")
-        });
-
-        Console.WriteLine($"Forged SafeTensors Checkpoint ({summary.OutputArchitecture}): {summary.OutputPath}");
-        Console.WriteLine($"  Written / Pruned    : {summary.WrittenTensors:N0} tensors ({CheckpointInspector.FormatBytes(summary.OutputFileBytes)}) | Pruned EMA: {summary.PrunedEmaTensors:N0} ({CheckpointInspector.FormatBytes(summary.PrunedEmaBytes)})");
-        if (summary.SwappedVaeTensors > 0) Console.WriteLine($"  Swapped VAE Tensors : {summary.SwappedVaeTensors:N0}");
-        return 0;
-    }
-
-    private static int RunMerge(string[] args)
-    {
-        if (args.Length < 3)
-        {
-            Console.Error.WriteLine("Usage: diffusion-forge merge <model_a.safetensors> <model_b.safetensors> <out.safetensors> [--alpha 0.5] [--in-alpha 0.5] [--mid-alpha 0.5] [--out-alpha 0.5] [--te-alpha 0.5] [--slerp] [--precision bf16|fp16|fp32|preserve]");
-            return 2;
-        }
-
-        double baseAlpha = GetDoubleArg(args, "--alpha", 0.5);
-        var profile = new BlockWeightProfile
-        {
-            BaseAlpha = baseAlpha,
-            InputBlocksAlpha = GetDoubleArg(args, "--in-alpha", baseAlpha),
-            MiddleBlockAlpha = GetDoubleArg(args, "--mid-alpha", baseAlpha),
-            OutputBlocksAlpha = GetDoubleArg(args, "--out-alpha", baseAlpha),
-            TextEncoderAlpha = GetDoubleArg(args, "--te-alpha", baseAlpha),
-            VaeAlpha = GetDoubleArg(args, "--vae-alpha", 0.0),
-            Method = HasFlag(args, "--slerp") ? MergeMethod.Slerp : MergeMethod.LinearWeightedSum
-        };
-
-        var summary = CheckpointBuilder.Forge(new CheckpointForgeRecipe
-        {
-            PrimaryCheckpointPath = args[0],
-            SecondaryCheckpointPath = args[1],
-            OutputPath = args[2],
-            MergeWeights = profile,
-            TargetPrecision = ParsePrecision(GetStringArg(args, "--precision", "bf16")),
-            PruneEmaWeights = true
-        });
-
-        Console.WriteLine($"Merged Checkpoints ({profile.Method}): {summary.OutputPath} ({CheckpointInspector.FormatBytes(summary.OutputFileBytes)})");
-        Console.WriteLine($"  Blended Tensors     : {summary.MergedTensors:N0} / {summary.WrittenTensors:N0}");
-        return 0;
-    }
-
-    private static int RunBakeLora(string[] args)
-    {
-        if (args.Length < 3)
-        {
-            Console.Error.WriteLine("Usage: diffusion-forge bake-lora <base.safetensors> <lora.safetensors> <out.safetensors> [--strength 1.0] [--precision bf16|fp16|fp32|preserve]");
-            return 2;
-        }
-
-        double strength = GetDoubleArg(args, "--strength", 1.0);
-        var summary = CheckpointBuilder.Forge(new CheckpointForgeRecipe
-        {
-            PrimaryCheckpointPath = args[0],
-            OutputPath = args[2],
-            LorasToBake = [new LoraBakeSpec { LoraPath = args[1], Strength = strength }],
-            TargetPrecision = ParsePrecision(GetStringArg(args, "--precision", "bf16")),
-            PruneEmaWeights = true
-        });
-
-        Console.WriteLine($"Baked LoRA into Checkpoint: {summary.OutputPath} ({CheckpointInspector.FormatBytes(summary.OutputFileBytes)})");
-        Console.WriteLine($"  Updated Weight Mats : {summary.BakedLoraTargets:N0} @ strength={strength:0.##}");
-        return 0;
-    }
-
-    private static int RunExportGguf(string[] args)
-    {
-        if (args.Length < 2)
-        {
-            Console.Error.WriteLine("Usage: diffusion-forge export-gguf <in.safetensors> <out.gguf> [--quant q8_0|bf16|f16|f32] [--backbone-only] [--name title]");
-            return 2;
-        }
-
-        GgufQuantType qt = GetStringArg(args, "--quant", "q8_0").ToLowerInvariant() switch
-        {
-            "f32" or "fp32" => GgufQuantType.F32,
-            "f16" or "fp16" => GgufQuantType.F16,
-            "bf16" => GgufQuantType.BF16,
-            _ => GgufQuantType.Q8_0
-        };
-
-        var summary = GgufDiffusionExporter.Export(new GgufExportOptions
-        {
-            InputSafeTensorsPath = args[0],
-            OutputGgufPath = args[1],
-            QuantType = qt,
-            BackboneOnly = HasFlag(args, "--backbone-only"),
-            ModelName = GetStringArgOrNull(args, "--name")
-        });
-
-        Console.WriteLine($"Exported Native GGUF ({summary.ArchTag} / {summary.EffectiveQuant}): {summary.OutputPath}");
-        Console.WriteLine($"  Tensors / Size      : {summary.ExportedTensors:N0} ({summary.QuantizedTensors:N0} Q8_0 blocks) | {CheckpointInspector.FormatBytes(summary.OutputFileBytes)}");
-        return 0;
-    }
-
-    private static int RunEmit(string[] args)
-    {
-        if (args.Length < 1)
-        {
-            Console.Error.WriteLine("Usage: diffusion-forge emit <out_dir> [--arch sd15|sdxl|ponyxl|flux1] [--backend cuda|tpu] [--name custom_ckpt] [--tpu-type v6e-4]");
-            return 2;
-        }
-
-        DiffusionArch arch = GetStringArg(args, "--arch", "sdxl").ToLowerInvariant() switch
-        {
-            "sd15" => DiffusionArch.Sd15,
-            "ponyxl" => DiffusionArch.PonyXl,
-            "flux1" or "flux" => DiffusionArch.Flux1,
-            _ => DiffusionArch.Sdxl
-        };
-
-        ComputeTarget backend = GetStringArg(args, "--backend", "cuda").Equals("tpu", StringComparison.OrdinalIgnoreCase)
-            ? ComputeTarget.CloudTpuXla
-            : ComputeTarget.CudaDiffusers;
-
-        var profile = TrainingPipelineEmitter.CreateDefaultProfile(arch, backend, GetStringArg(args, "--name", "custom_ckpt")) with
-        {
+            ProjectDir = projectDir,
+            RawImagesDir = GetStringArg(args, "--images", ""),
             TpuAcceleratorType = GetStringArg(args, "--tpu-type", "v6e-4")
         };
 
-        var bundle = TrainingPipelineEmitter.Emit(profile, args[0]);
-        Console.WriteLine($"Emitted Full-Checkpoint Training Bundle ({bundle.Profile.Architecture} / {bundle.Profile.Backend}): {bundle.OutputDirectory}");
+        var bundle = ScratchDitEmitter.Emit(profile, projectDir);
+        Console.WriteLine($"Initialized From-Scratch Image Model Project ({bundle.Profile.ModelName} | {bundle.Profile.Mode} | {bundle.Profile.Preset}): {bundle.OutputDirectory}");
+        Console.WriteLine($"  Owned Parameters    : {bundle.Estimate.TotalOwnedParameters:N0} ({bundle.Estimate.TotalOwnedParameters / 1_000_000.0:0.0}M) [DiT={bundle.Estimate.DitParameters / 1_000_000.0:0.0}M]");
+        Console.WriteLine($"  Dataset Guidance    : {bundle.Estimate.RecommendedDatasetGuidance}");
         foreach (string f in bundle.Files.Keys) Console.WriteLine($"  - {f}");
         return 0;
+    }
+
+    private static int RunBlueprint(string[] args)
+    {
+        var profile = ParseScratchProfile(args);
+        var est = DitBlueprint.Estimate(profile);
+        if (HasFlag(args, "--json"))
+        {
+            Console.WriteLine(JsonSerializer.Serialize(new { profile, estimate = est }, new JsonSerializerOptions { WriteIndented = true }));
+            return 0;
+        }
+
+        Console.WriteLine(DitBlueprint.FormatReport(profile, est));
+        return 0;
+    }
+
+    private static async Task<int> RunDoctorAsync(string[] args)
+    {
+        string? projectDir = GetStringArgOrNull(args, "--project");
+        string? pythonPath = GetStringArgOrNull(args, "--python");
+        var rep = await FoundryRuntime.ProbeEnvironmentAsync(projectDir, pythonPath).ConfigureAwait(false);
+        Console.WriteLine($"Diffusion Forge Environment Doctor:");
+        Console.WriteLine($"  Python              : {rep.ResolvedPython ?? "(not found)"} ({rep.PythonVersion})");
+        Console.WriteLine($"  PyTorch / CUDA      : torch={rep.HasTorch} ({rep.TorchVersion}) | CUDA={rep.CudaAvailable} {(string.IsNullOrEmpty(rep.GpuName) ? "" : $"[{rep.GpuName}]")}");
+        Console.WriteLine($"  Clean-Room Packages : torchvision={rep.HasTorchvision} | safetensors={rep.HasSafetensors} | pillow={rep.HasPillow}");
+        Console.WriteLine($"  Hybrid Packages     : diffusers={rep.HasDiffusers} | transformers={rep.HasTransformers}");
+        Console.WriteLine($"  Status              : {rep.Summary}");
+        return rep.IsCleanRoomReady ? 0 : 1;
+    }
+
+    private static async Task<int> RunSetupVenvAsync(string[] args)
+    {
+        if (args.Length < 1)
+        {
+            Console.Error.WriteLine("Usage: diffusion-forge setup-venv <project_dir> [--python <path>]");
+            return 2;
+        }
+        var log = new Progress<string>(Console.WriteLine);
+        return await FoundryRuntime.BootstrapProjectVenvAsync(args[0], GetStringArgOrNull(args, "--python"), log).ConfigureAwait(false);
     }
 
     private static async Task<int> RunCurateAsync(string[] args)
     {
         if (args.Length < 2)
         {
-            Console.Error.WriteLine("Usage: diffusion-forge curate <raw_dir> <shards_dir> [--res 512] [--min-side 256] [--max-aspect 2.5] [--shard-size 1000] [--require-caption] [--no-dedupe] [--json]");
+            Console.Error.WriteLine("Usage: diffusion-forge curate <raw_dir> <shards_dir> [--res 256] [--min-side 128] [--max-aspect 2.5] [--shard-size 1000] [--require-caption] [--no-dedupe] [--json]");
             return 2;
         }
 
@@ -247,8 +117,8 @@ public static class Program
         {
             InputDirectory = args[0],
             OutputShardsDirectory = args[1],
-            TargetResolution = GetIntArg(args, "--res", 512),
-            MinShortSide = GetIntArg(args, "--min-side", 256),
+            TargetResolution = GetIntArg(args, "--res", 256),
+            MinShortSide = GetIntArg(args, "--min-side", 128),
             MaxAspectRatio = GetDoubleArg(args, "--max-aspect", 2.5),
             SamplesPerShard = GetIntArg(args, "--shard-size", 1000),
             DeduplicateSha256 = !HasFlag(args, "--no-dedupe"),
@@ -266,12 +136,8 @@ public static class Program
 
         Console.WriteLine($"Dataset Foundry Sharding Complete: {summary.OutputShardsDirectory}");
         Console.WriteLine($"  Scanned / Kept      : {summary.TotalFilesScanned:N0} scanned | {summary.KeptSamples:N0} kept ({summary.CaptionedSamples:N0} captioned)");
-        Console.WriteLine($"  Rejected            : corrupt={summary.RejectedCorrupt} animated/unsupported={summary.RejectedAnimatedOrUnsupported} low-res={summary.RejectedLowRes} aspect={summary.RejectedExtremeAspect} dupes={summary.RejectedDuplicates} no-caption={summary.RejectedMissingCaption}");
+        Console.WriteLine($"  Rejected            : corrupt={summary.RejectedCorrupt} animated={summary.RejectedAnimatedOrUnsupported} low-res={summary.RejectedLowRes} aspect={summary.RejectedExtremeAspect} dupes={summary.RejectedDuplicates} no-caption={summary.RejectedMissingCaption}");
         Console.WriteLine($"  Shards / Size       : {summary.Shards.Count:N0} POSIX .tar shards ({CheckpointInspector.FormatBytes(summary.TotalPackedBytes)}) | Manifest: {summary.ManifestPath}");
-        foreach (var (bucket, count) in summary.BucketHistogram.OrderByDescending(kv => kv.Value).Take(8))
-        {
-            Console.WriteLine($"    - bucket {bucket,-10} : {count:N0} samples");
-        }
         return 0;
     }
 
@@ -280,8 +146,15 @@ public static class Program
         string? testImage = GetStringArgOrNull(args, "--test-image");
         if (args.Length < 1 && testImage is null)
         {
-            Console.Error.WriteLine("Usage: diffusion-forge caption <dir> [--endpoint http://127.0.0.1:11436] [--model auto] [--style dense|tags] [--concurrency 1] [--overwrite] [--test-image path]");
+            Console.Error.WriteLine("Usage: diffusion-forge caption <dir> [--fallback-from-filenames] [--endpoint http://127.0.0.1:11436] [--model auto] [--style dense|tags] [--concurrency 1] [--overwrite] [--test-image path]");
             return 2;
+        }
+
+        if (HasFlag(args, "--fallback-from-filenames"))
+        {
+            var (written, skipped) = await DatasetFoundry.GenerateFallbackCaptionsAsync(args[0], HasFlag(args, "--overwrite")).ConfigureAwait(false);
+            Console.WriteLine($"Generated filename/folder fallback captions in {args[0]}: written={written:N0}, skipped={skipped:N0}");
+            return 0;
         }
 
         var options = new VisionCaptionOptions
@@ -310,90 +183,213 @@ public static class Program
         return summary.Failed > 0 && summary.Captioned == 0 ? 1 : 0;
     }
 
-    private static int RunBlueprint(string[] args)
-    {
-        var profile = ParseScratchProfile(args);
-        var est = DitBlueprint.Estimate(profile);
-        if (HasFlag(args, "--json"))
-        {
-            Console.WriteLine(JsonSerializer.Serialize(new { profile, estimate = est }, new JsonSerializerOptions { WriteIndented = true }));
-            return 0;
-        }
-
-        Console.WriteLine(DitBlueprint.FormatReport(profile, est));
-        return 0;
-    }
-
-    private static int RunEmitScratch(string[] args)
+    private static async Task<int> RunTrainAsync(string[] args)
     {
         if (args.Length < 1)
         {
-            Console.Error.WriteLine("Usage: diffusion-forge emit-scratch <out_dir> [--preset tiny|s|b|l|xl] [--backend cuda|tpu] [--vae flux16|sdxl4|custom] [--te t5base|t5large|t5xxl|clipl] [--name haven_dit_v1] [--tpu-type v6e-4]");
+            Console.Error.WriteLine("Usage: diffusion-forge train <project_dir> [--phase all|vae|precache|dit] [--stage 1|2|3] [--synthetic] [--max-steps N] [--res N] [--batch-size N] [--raw-dir <dir>] [--val-prompt \"...\"] [--python <path>]");
             return 2;
         }
 
-        var profile = ParseScratchProfile(args.Skip(1).ToArray()) with
+        var log = new Progress<string>(Console.WriteLine);
+        return await FoundryRuntime.RunTrainingAsync(new TrainingRunOptions
         {
-            OutputDir = args[0],
-            TpuAcceleratorType = GetStringArg(args, "--tpu-type", "v6e-4")
-        };
+            ProjectDirectory = args[0],
+            Phase = GetStringArg(args, "--phase", "all"),
+            Stage = GetIntArg(args, "--stage", 1),
+            SyntheticSmokeTest = HasFlag(args, "--synthetic"),
+            MaxStepsOverride = GetIntArg(args, "--max-steps", 0),
+            ResolutionOverride = GetIntArg(args, "--res", 0),
+            BatchSizeOverride = GetIntArg(args, "--batch-size", 0),
+            RawImagesDirOverride = GetStringArgOrNull(args, "--raw-dir"),
+            ValidationPrompt = GetStringArgOrNull(args, "--val-prompt"),
+            PythonExecutable = GetStringArgOrNull(args, "--python")
+        }, log).ConfigureAwait(false);
+    }
 
-        var bundle = ScratchDitEmitter.Emit(profile, args[0]);
-        Console.WriteLine($"Emitted From-Scratch Rectified Flow DiT Foundry ({bundle.Profile.Preset} / {bundle.Estimate.TotalParameters / 1_000_000.0:0.0}M params / {bundle.Profile.Backend}): {bundle.OutputDirectory}");
-        foreach (string f in bundle.Files.Keys) Console.WriteLine($"  - {f}");
+    private static async Task<int> RunGenerateAsync(string[] args)
+    {
+        if (args.Length < 1)
+        {
+            Console.Error.WriteLine("Usage: diffusion-forge generate <project_dir> --prompt \"...\" [--negative \"...\"] [--out sample.png] [--steps 28] [--cfg 5.0] [--res 0] [--seed 42] [--dit <path>]");
+            return 2;
+        }
+        string? prompt = GetStringArgOrNull(args, "--prompt");
+        if (string.IsNullOrWhiteSpace(prompt))
+        {
+            Console.Error.WriteLine("Missing required --prompt argument.");
+            return 2;
+        }
+
+        var log = new Progress<string>(Console.WriteLine);
+        string outImg = await FoundryRuntime.RunGenerateAsync(new GenerateImageOptions
+        {
+            ProjectDirectory = args[0],
+            Prompt = prompt,
+            NegativePrompt = GetStringArg(args, "--negative", ""),
+            OutputImagePath = GetStringArgOrNull(args, "--out"),
+            DitCheckpointPath = GetStringArgOrNull(args, "--dit"),
+            Steps = GetIntArg(args, "--steps", 28),
+            CfgScale = GetDoubleArg(args, "--cfg", 5.0),
+            Resolution = GetIntArg(args, "--res", 0),
+            Seed = GetIntArg(args, "--seed", 42),
+            PythonExecutable = GetStringArgOrNull(args, "--python")
+        }, log).ConfigureAwait(false);
+
+        Console.WriteLine($"Generated Image: {outImg}");
         return 0;
     }
 
-    private static async Task<int> RunHavenCheckAsync(string[] args)
+    private static int RunPackage(string[] args)
     {
-        string url = GetStringArg(args, "--url", "http://127.0.0.1:1234");
-        var t = await HavenDiffusionClient.ProbeAsync(url).ConfigureAwait(false);
-        if (!t.IsReachable)
+        if (args.Length < 2)
         {
-            Console.Error.WriteLine($"Haven Diffusion unreachable at {t.ServerUrl}: {t.ErrorMessage}");
-            return 1;
+            Console.Error.WriteLine("Usage: diffusion-forge package <project_dir> <out.safetensors> [--precision bf16|fp16|fp32|preserve] [--gguf out.gguf] [--quant q8_0|bf16|f16|f32]");
+            return 2;
         }
-        Console.WriteLine($"Haven Diffusion Online ({t.ServerUrl}) | Active: {t.ActiveModel ?? "N/A"}");
-        foreach (string m in t.Models) Console.WriteLine($"  - {m}");
+
+        ScalarPrecision prec = GetStringArg(args, "--precision", "bf16").ToLowerInvariant() switch
+        {
+            "preserve" => ScalarPrecision.Preserve,
+            "fp32" or "f32" => ScalarPrecision.Fp32,
+            "fp16" or "f16" => ScalarPrecision.Fp16,
+            _ => ScalarPrecision.Bf16
+        };
+        GgufQuantType qt = ParseQuant(GetStringArg(args, "--quant", "q8_0"));
+
+        var summary = ModelPackager.PackageProject(new ModelPackageOptions
+        {
+            ProjectDirectory = args[0],
+            OutputSafeTensorsPath = args[1],
+            BackbonePrecision = prec,
+            KeepVaeAndTextFp32 = !HasFlag(args, "--no-fp32-vae"),
+            OutputGgufPath = GetStringArgOrNull(args, "--gguf"),
+            GgufQuant = qt
+        }, new Progress<string>(Console.WriteLine));
+
+        Console.WriteLine($"Packaged Brand-New Image Model: {summary.SafeTensorsPath} ({CheckpointInspector.FormatBytes(summary.SafeTensorsBytes)})");
+        Console.WriteLine($"  Components          : DiT={summary.IncludedDit} | VAE={summary.IncludedVae} | TextEncoder={summary.IncludedTextEncoder} | Tokenizer={summary.EmbeddedTokenizer} ({summary.WrittenTensors:N0} tensors)");
+        if (summary.GgufExport is not null)
+        {
+            Console.WriteLine($"  Exported GGUF       : {summary.GgufExport.OutputPath} ({summary.GgufExport.ArchTag} / {summary.GgufExport.EffectiveQuant}, {CheckpointInspector.FormatBytes(summary.GgufExport.OutputFileBytes)})");
+        }
+        return 0;
+    }
+
+    private static int RunInspect(string[] args)
+    {
+        if (args.Length < 1)
+        {
+            Console.Error.WriteLine("Usage: diffusion-forge inspect <model.safetensors|model.gguf> [--json]");
+            return 2;
+        }
+
+        var rep = CheckpointInspector.Inspect(args[0]);
+        if (HasFlag(args, "--json"))
+        {
+            Console.WriteLine(JsonSerializer.Serialize(new
+            {
+                rep.FilePath,
+                rep.Format,
+                rep.DetectedArchitecture,
+                rep.DetectedPrediction,
+                rep.TensorCount,
+                rep.TotalParameters,
+                rep.TotalTensorBytes,
+                rep.HasBackbone,
+                rep.HasVae,
+                rep.HasTextEncoder,
+                rep.DtypeCounts,
+                rep.ComponentBreakdown,
+                rep.Warnings
+            }, new JsonSerializerOptions { WriteIndented = true }));
+            return 0;
+        }
+
+        Console.WriteLine($"Diffusion Forge Model Audit: {rep.FilePath}");
+        Console.WriteLine($"  Format / Arch       : {rep.Format} (v{rep.FormatVersion}) | {rep.DetectedArchitecture} | Pred: {rep.DetectedPrediction}");
+        Console.WriteLine($"  Tensors / Params    : {rep.TensorCount:N0} tensors | {rep.TotalParameters:N0} params ({CheckpointInspector.FormatBytes(rep.FileSizeBytes)})");
+        Console.WriteLine($"  Components          : Backbone={rep.HasBackbone} | VAE={rep.HasVae} | TextEncoder={rep.HasTextEncoder}");
+        foreach (var comp in rep.ComponentBreakdown)
+        {
+            Console.WriteLine($"    - {comp.Component,-13} {comp.TensorCount,5:N0} tensors | {CheckpointInspector.FormatBytes(comp.TotalBytes),9} | primary {comp.PrimaryDtype}");
+        }
+        foreach (string w in rep.Warnings) Console.WriteLine($"  [WARN] {w}");
+        return 0;
+    }
+
+    private static int RunExportGguf(string[] args)
+    {
+        if (args.Length < 2)
+        {
+            Console.Error.WriteLine("Usage: diffusion-forge export-gguf <in.safetensors> <out.gguf> [--quant q8_0|bf16|f16|f32] [--backbone-only] [--name title]");
+            return 2;
+        }
+
+        var summary = GgufDiffusionExporter.Export(new GgufExportOptions
+        {
+            InputSafeTensorsPath = args[0],
+            OutputGgufPath = args[1],
+            QuantType = ParseQuant(GetStringArg(args, "--quant", "q8_0")),
+            BackboneOnly = HasFlag(args, "--backbone-only"),
+            ModelName = GetStringArgOrNull(args, "--name")
+        });
+
+        Console.WriteLine($"Exported Native GGUF ({summary.ArchTag} / {summary.EffectiveQuant}): {summary.OutputPath}");
+        Console.WriteLine($"  Tensors / Size      : {summary.ExportedTensors:N0} ({summary.QuantizedTensors:N0} Q8_0 blocks) | {CheckpointInspector.FormatBytes(summary.OutputFileBytes)}");
         return 0;
     }
 
     private static ScratchDitProfile ParseScratchProfile(string[] args)
     {
-        DitPreset preset = GetStringArg(args, "--preset", "b").ToLowerInvariant() switch
+        FoundryMode mode = GetStringArg(args, "--mode", "clean-room").ToLowerInvariant() switch
+        {
+            "hybrid" or "open-latent" => FoundryMode.HybridOpenLatent,
+            _ => FoundryMode.CleanRoomScratch
+        };
+        DitPreset preset = GetStringArg(args, "--preset", "micro").ToLowerInvariant() switch
         {
             "tiny" => DitPreset.Tiny,
             "s" or "small" => DitPreset.Small,
+            "b" or "base" => DitPreset.Base,
             "l" or "large" => DitPreset.Large,
             "xl" => DitPreset.Xl,
-            _ => DitPreset.Base
+            _ => DitPreset.Micro
         };
-        ComputeTarget backend = GetStringArg(args, "--backend", "tpu").Equals("cuda", StringComparison.OrdinalIgnoreCase)
-            ? ComputeTarget.CudaDiffusers
-            : ComputeTarget.CloudTpuXla;
-        FoundryVaeKind vae = GetStringArg(args, "--vae", "flux16").ToLowerInvariant() switch
+        ComputeTarget backend = GetStringArg(args, "--backend", "local").Equals("tpu", StringComparison.OrdinalIgnoreCase)
+            ? ComputeTarget.CloudTpuXla
+            : ComputeTarget.LocalGpuOrCpu;
+
+        string? vaeArg = GetStringArgOrNull(args, "--vae");
+        FoundryVaeKind? vae = vaeArg?.ToLowerInvariant() switch
         {
+            "cleanroom" or "custom" => FoundryVaeKind.CleanRoomCustom,
             "sdxl4" or "sdxl" => FoundryVaeKind.Sdxl4Ch,
-            "custom" or "cleanroom" => FoundryVaeKind.CleanRoomCustom,
-            _ => FoundryVaeKind.Flux16Ch
+            "flux16" or "flux" => FoundryVaeKind.Flux16Ch,
+            _ => null
         };
-        FoundryTextEncoderKind te = GetStringArg(args, "--te", "t5base").ToLowerInvariant() switch
+
+        string? teArg = GetStringArgOrNull(args, "--te");
+        FoundryTextEncoderKind? te = teArg?.ToLowerInvariant() switch
         {
+            "cleanroom" => FoundryTextEncoderKind.CleanRoomTransformer,
+            "t5base" => FoundryTextEncoderKind.T5Base,
             "t5large" => FoundryTextEncoderKind.T5Large,
             "t5xxl" => FoundryTextEncoderKind.T5Xxl,
             "clipl" or "clip" => FoundryTextEncoderKind.ClipL,
-            _ => FoundryTextEncoderKind.T5Base
+            _ => null
         };
-        string name = GetStringArg(args, "--name", "haven_dit_v1");
-        return DitBlueprint.CreatePreset(preset, backend, name, vae, te);
+
+        string name = GetStringArg(args, "--name", "my_image_model");
+        return DitBlueprint.CreatePreset(preset, mode, backend, name, vae, te);
     }
 
-    private static ScalarPrecision ParsePrecision(string raw) => raw.ToLowerInvariant() switch
+    private static GgufQuantType ParseQuant(string raw) => raw.ToLowerInvariant() switch
     {
-        "preserve" or "keep" => ScalarPrecision.Preserve,
-        "fp32" or "f32" => ScalarPrecision.Fp32,
-        "fp16" or "f16" => ScalarPrecision.Fp16,
-        _ => ScalarPrecision.Bf16
+        "f32" or "fp32" => GgufQuantType.F32,
+        "f16" or "fp16" => GgufQuantType.F16,
+        "bf16" => GgufQuantType.BF16,
+        _ => GgufQuantType.Q8_0
     };
 
     private static int UnknownCommand(string cmd)
@@ -405,21 +401,19 @@ public static class Program
     private static void PrintUsage()
     {
         Console.WriteLine("""
-            Diffusion Forge — From-Scratch Image Model Foundry & Streaming Checkpoint Workbench (.NET 10)
-            Checkpoint Workbench Commands:
-              inspect       <model.safetensors|model.gguf> [--json]
-              forge         <in.safetensors> <out.safetensors> [--precision bf16|fp16|fp32|preserve] [--swap-vae vae.safetensors] [--keep-ema]
-              merge         <a.safetensors> <b.safetensors> <out.safetensors> [--alpha 0.5] [--in-alpha ..] [--mid-alpha ..] [--out-alpha ..] [--slerp]
-              bake-lora     <base.safetensors> <lora.safetensors> <out.safetensors> [--strength 1.0]
-              export-gguf   <in.safetensors> <out.gguf> [--quant q8_0|bf16|f16|f32] [--backbone-only]
-              emit          <out_dir> [--arch sd15|sdxl|ponyxl|flux1] [--backend cuda|tpu] [--name ckpt]
-              haven-check   [--url http://127.0.0.1:1234]
-
-            From-Scratch Foundry Commands:
-              curate        <raw_dir> <shards_dir> [--res 512] [--min-side 256] [--shard-size 1000] [--require-caption] [--json]
-              caption       <dir> [--endpoint http://127.0.0.1:11436] [--model auto] [--style dense|tags] [--test-image img.png]
-              blueprint     [--preset tiny|s|b|l|xl] [--vae flux16|sdxl4|custom] [--te t5base|t5large|t5xxl|clipl] [--backend cuda|tpu] [--json]
-              emit-scratch  <out_dir> [--preset tiny|s|b|l|xl] [--backend cuda|tpu] [--vae flux16|sdxl4|custom] [--te t5base|t5large|t5xxl|clipl] [--name haven_dit_v1]
+            Diffusion Forge — Build Brand-New Image Models From Scratch With Your Training Images (.NET 10)
+            Commands:
+              init         <project_dir> [--name my_model] [--mode clean-room|hybrid] [--preset micro|tiny|s|b|l|xl] [--backend local|tpu] [--images <raw_dir>]
+              blueprint    [--mode clean-room|hybrid] [--preset micro|tiny|s|b|l|xl] [--backend local|tpu] [--json]
+              doctor       [--project <dir>] [--python <path>]
+              setup-venv   <project_dir> [--python <path>]
+              caption      <raw_dir> [--fallback-from-filenames] [--endpoint http://127.0.0.1:11436] [--style dense|tags] [--test-image img.png]
+              curate       <raw_dir> <shards_dir> [--res 256] [--min-side 128] [--shard-size 1000] [--require-caption] [--json]
+              train        <project_dir> [--phase all|vae|precache|dit] [--stage 1|2|3] [--synthetic] [--max-steps N]
+              generate     <project_dir> --prompt "..." [--out sample.png] [--steps 28] [--cfg 5.0] [--seed 42]
+              package      <project_dir> <out.safetensors> [--precision bf16|fp16|fp32] [--gguf out.gguf] [--quant q8_0|bf16|f16|f32]
+              inspect      <model.safetensors|model.gguf> [--json]
+              export-gguf  <in.safetensors> <out.gguf> [--quant q8_0|bf16|f16|f32] [--backbone-only]
             """);
     }
 

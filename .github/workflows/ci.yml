@@ -18,22 +18,25 @@ jobs:
         run: dotnet build DiffusionForge.csproj -c Release
       - name: Run Unit Tests via Root Launcher
         run: dotnet run -c Release --no-build -- test
-      - name: Verify Emitted CUDA & Cloud TPU Python Syntax
+      - name: Verify All Emitted From-Scratch Python Modules (Clean-Room & Hybrid)
         run: |
           TMP_DIR=$(mktemp -d)
-          for arch in sd15 sdxl ponyxl flux1; do
-            dotnet run -c Release --no-build -- emit "$TMP_DIR/cuda_$arch" --arch "$arch" --backend cuda --name "ci_$arch"
-            python3 -m py_compile "$TMP_DIR/cuda_$arch/train_checkpoint_cuda.py"
-            dotnet run -c Release --no-build -- emit "$TMP_DIR/tpu_$arch" --arch "$arch" --backend tpu --tpu-type v6e-4 --name "ci_tpu_$arch"
-            python3 -m py_compile "$TMP_DIR/tpu_$arch/train_checkpoint_tpu.py"
+          for mode in clean-room hybrid; do
+            for preset in micro tiny b xl; do
+              dotnet run -c Release --no-build -- blueprint --mode "$mode" --preset "$preset" --json > /dev/null
+              dotnet run -c Release --no-build -- init "$TMP_DIR/${mode}_${preset}_local" --mode "$mode" --preset "$preset" --backend local --name "ci_${preset}"
+              python3 -m py_compile \
+                "$TMP_DIR/${mode}_${preset}_local/model_vae.py" \
+                "$TMP_DIR/${mode}_${preset}_local/train_vae_scratch.py" \
+                "$TMP_DIR/${mode}_${preset}_local/model_text.py" \
+                "$TMP_DIR/${mode}_${preset}_local/model_dit.py" \
+                "$TMP_DIR/${mode}_${preset}_local/precache_latents.py" \
+                "$TMP_DIR/${mode}_${preset}_local/train_dit_scratch.py" \
+                "$TMP_DIR/${mode}_${preset}_local/generate.py"
+            done
           done
-          for preset in tiny b xl; do
-            dotnet run -c Release --no-build -- blueprint --preset "$preset" --json > /dev/null
-            dotnet run -c Release --no-build -- emit-scratch "$TMP_DIR/scratch_cuda_$preset" --preset "$preset" --backend cuda --name "ci_dit_$preset"
-            python3 -m py_compile "$TMP_DIR/scratch_cuda_$preset/model_dit.py" "$TMP_DIR/scratch_cuda_$preset/precache_latents.py" "$TMP_DIR/scratch_cuda_$preset/train_dit_scratch.py"
-            dotnet run -c Release --no-build -- emit-scratch "$TMP_DIR/scratch_tpu_$preset" --preset "$preset" --backend tpu --tpu-type v6e-4 --name "ci_dit_tpu_$preset"
-            python3 -m py_compile "$TMP_DIR/scratch_tpu_$preset/model_dit.py" "$TMP_DIR/scratch_tpu_$preset/precache_latents.py" "$TMP_DIR/scratch_tpu_$preset/train_dit_scratch.py"
-          done
+          dotnet run -c Release --no-build -- init "$TMP_DIR/tpu_b" --mode hybrid --preset b --backend tpu --tpu-type v6e-4 --name "ci_tpu_b"
+          python3 -m py_compile "$TMP_DIR/tpu_b/model_dit.py" "$TMP_DIR/tpu_b/precache_latents.py" "$TMP_DIR/tpu_b/train_dit_scratch.py" "$TMP_DIR/tpu_b/generate.py"
 
   build-and-test-windows:
     runs-on: windows-latest
@@ -42,7 +45,7 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.x'
-      - name: Build Full Solution including WPF Workbench (Release)
+      - name: Build Full Solution including WPF From-Scratch Studio (Release)
         run: dotnet build DiffusionForge.slnx -c Release
       - name: Run Unit Tests via Root Launcher
         run: dotnet run -c Release --no-build -- test

@@ -1,0 +1,450 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Text;
+using System.Text.Json;
+
+namespace DiffusionForge.Core;
+
+/// <summary>Python, PyTorch, CUDA, and dependency preflight status for local from-scratch training.</summary>
+public sealed record FoundryEnvironmentReport
+{
+    public string? ResolvedPython { get; init; }
+    public string PythonVersion { get; init; } = "";
+    public bool HasTorch { get; init; }
+    public string TorchVersion { get; init; } = "";
+    public bool CudaAvailable { get; init; }
+    public string GpuName { get; init; } = "";
+    public bool HasSafetensors { get; init; }
+    public bool HasPillow { get; init; }
+    public bool HasTorchvision { get; init; }
+    public bool HasDiffusers { get; init; }
+    public bool HasTransformers { get; init; }
+    public bool IsCleanRoomReady => !string.IsNullOrWhiteSpace(ResolvedPython) && HasTorch && HasTorchvision && HasSafetensors && HasPillow;
+    public bool IsHybridReady => IsCleanRoomReady && HasDiffusers && HasTransformers;
+    public string Summary { get; init; } = "";
+}
+
+/// <summary>Structured live telemetry event parsed from @@FORGE_JSON lines during VAE or DiT training.</summary>
+public sealed record TrainingTelemetryEvent
+{
+    public string EventType { get; init; } = "step";
+    public string Phase { get; init; } = "dit";
+    public int Stage { get; init; }
+    public int Step { get; init; }
+    public int TotalSteps { get; init; }
+    public double Loss { get; init; }
+    public double LearningRate { get; init; }
+    public double StepsPerSec { get; init; }
+    public string SampleImagePath { get; init; } = "";
+    public string CheckpointPath { get; init; } = "";
+    public long Parameters { get; init; }
+}
+
+/// <summary>Options for launching a live from-scratch training phase inside Diffusion Forge.</summary>
+public sealed record TrainingRunOptions
+{
+    public required string ProjectDirectory { get; init; }
+    public string Phase { get; init; } = "all"; // vae | precache | dit | all
+    public int Stage { get; init; } = 1;
+    public bool SyntheticSmokeTest { get; init; } = false;
+    public int MaxStepsOverride { get; init; } = 0;
+    public int ResolutionOverride { get; init; } = 0;
+    public int BatchSizeOverride { get; init; } = 0;
+    public string? RawImagesDirOverride { get; init; }
+    public string? ValidationPrompt { get; init; }
+    public string? PythonExecutable { get; init; }
+}
+
+/// <summary>Options for running prompt-to-image generation from a trained Diffusion Forge project.</summary>
+public sealed record GenerateImageOptions
+{
+    public required string ProjectDirectory { get; init; }
+    public required string Prompt { get; init; }
+    public string NegativePrompt { get; init; } = "";
+    public string? OutputImagePath { get; init; }
+    public string? DitCheckpointPath { get; init; }
+    public int Steps { get; init; } = 28;
+    public double CfgScale { get; init; } = 5.0;
+    public int Resolution { get; init; } = 0;
+    public int Seed { get; init; } = 42;
+    public string? PythonExecutable { get; init; }
+}
+
+/// <summary>
+/// Manages local Python environment preflight, isolated project .venv bootstrapping,
+/// live supervised training execution (with @@FORGE_JSON telemetry), and prompt-to-image generation.
+/// </summary>
+public static class FoundryRuntime
+{
+    private const string ForgeJsonPrefix = "@@FORGE_JSON ";
+
+    /// <summary>Resolves the best Python executable (project .venv first, then explicit override, then PATH).</summary>
+    public static string? ResolvePythonExecutable(string? projectDir = null, string? explicitPython = null)
+    {
+        var candidates = new List<string>();
+        if (!string.IsNullOrWhiteSpace(explicitPython))
+            candidates.Add(explicitPython.Trim());
+
+        if (!string.IsNullOrWhiteSpace(projectDir))
+        {
+            string full = Path.GetFullPath(projectDir);
+            candidates.Add(Path.Combine(full, ".venv", "Scripts", "python.exe"));
+            candidates.Add(Path.Combine(full, ".venv", "bin", "python"));
+        }
+
+        candidates.Add("python");
+        candidates.Add("python3");
+
+        foreach (string c in candidates)
+        {
+            if (Path.IsPathRooted(c) && !File.Exists(c)) continue;
+            try
+            {
+                var psi = new ProcessStartInfo(c, "--version")
+                {
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                };
+                using var proc = Process.Start(psi);
+                if (proc is null) continue;
+                if (proc.WaitForExit(3000) && proc.ExitCode == 0)
+                {
+                    return c;
+                }
+            }
+            catch { }
+        }
+
+        return null;
+    }
+
+    /// <summary>Inspects Python, PyTorch, CUDA GPU, safetensors, Pillow, and optional Hybrid libraries.</summary>
+    public static async Task<FoundryEnvironmentReport> ProbeEnvironmentAsync(
+        string? projectDir = null,
+        string? explicitPython = null,
+        CancellationToken ct = default)
+    {
+        string? py = ResolvePythonExecutable(projectDir, explicitPython);
+        if (string.IsNullOrWhiteSpace(py))
+        {
+            return new FoundryEnvironmentReport
+            {
+                Summary = "Python 3.10+ not found on PATH or inside project .venv. Install Python 3.10+ to train locally."
+            };
+        }
+
+        const string probeCode =
+            "import json, sys, importlib.util\n" +
+            "res = {'py': sys.version.split()[0], 'torch': False, 'torch_ver': '', 'cuda': False, 'gpu': '', " +
+            "'tv': bool(importlib.util.find_spec('torchvision')), 'st': bool(importlib.util.find_spec('safetensors')), " +
+            "'pil': bool(importlib.util.find_spec('PIL')), 'diffusers': bool(importlib.util.find_spec('diffusers')), " +
+            "'transformers': bool(importlib.util.find_spec('transformers'))}\n" +
+            "try:\n" +
+            " import torch\n" +
+            " res['torch'] = True\n" +
+            " res['torch_ver'] = torch.__version__\n" +
+            " res['cuda'] = bool(torch.cuda.is_available())\n" +
+            " if res['cuda']: res['gpu'] = torch.cuda.get_device_name(0)\n" +
+            "except Exception:\n" +
+            " pass\n" +
+            "print(json.dumps(res))\n";
+
+        var psi = new ProcessStartInfo(py)
+        {
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true
+        };
+        psi.ArgumentList.Add("-c");
+        psi.ArgumentList.Add(probeCode);
+
+        using var proc = Process.Start(psi);
+        if (proc is null)
+        {
+            return new FoundryEnvironmentReport { ResolvedPython = py, Summary = $"Failed to launch {py}." };
+        }
+
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(20));
+
+        string stdout = await proc.StandardOutput.ReadToEndAsync(timeoutCts.Token).ConfigureAwait(false);
+        await proc.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
+
+        try
+        {
+            string line = stdout.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries).LastOrDefault() ?? "{}";
+            using var doc = JsonDocument.Parse(line);
+            var r = doc.RootElement;
+
+            var rep = new FoundryEnvironmentReport
+            {
+                ResolvedPython = py,
+                PythonVersion = r.TryGetProperty("py", out var vPy) ? vPy.GetString() ?? "" : "",
+                HasTorch = r.TryGetProperty("torch", out var vT) && vT.GetBoolean(),
+                TorchVersion = r.TryGetProperty("torch_ver", out var vTv) ? vTv.GetString() ?? "" : "",
+                CudaAvailable = r.TryGetProperty("cuda", out var vC) && vC.GetBoolean(),
+                GpuName = r.TryGetProperty("gpu", out var vG) ? vG.GetString() ?? "" : "",
+                HasTorchvision = r.TryGetProperty("tv", out var vTvis) && vTvis.GetBoolean(),
+                HasSafetensors = r.TryGetProperty("st", out var vSt) && vSt.GetBoolean(),
+                HasPillow = r.TryGetProperty("pil", out var vPil) && vPil.GetBoolean(),
+                HasDiffusers = r.TryGetProperty("diffusers", out var vDif) && vDif.GetBoolean(),
+                HasTransformers = r.TryGetProperty("transformers", out var vTr) && vTr.GetBoolean()
+            };
+
+            string accel = rep.CudaAvailable ? $"CUDA ({rep.GpuName})" : "CPU";
+            string status = rep.IsCleanRoomReady
+                ? $"Ready for Clean-Room From-Scratch Training ({accel} | Python {rep.PythonVersion} | PyTorch {rep.TorchVersion})"
+                : $"Missing Python training packages (torch={rep.HasTorch}, torchvision={rep.HasTorchvision}, safetensors={rep.HasSafetensors}, pillow={rep.HasPillow}). Click 'Setup Project .venv' or install requirements.txt.";
+            return rep with { Summary = status };
+        }
+        catch (Exception ex)
+        {
+            return new FoundryEnvironmentReport { ResolvedPython = py, Summary = $"Environment probe parse error: {ex.Message}" };
+        }
+    }
+
+    /// <summary>Creates an isolated .venv inside the model project directory and installs requirements.txt inside it.</summary>
+    public static async Task<int> BootstrapProjectVenvAsync(
+        string projectDir,
+        string? basePython = null,
+        IProgress<string>? log = null,
+        CancellationToken ct = default)
+    {
+        string full = Path.GetFullPath(projectDir);
+        string reqPath = Path.Combine(full, "requirements.txt");
+        if (!File.Exists(reqPath))
+            throw new FileNotFoundException($"requirements.txt not found in {full}. Initialize the model project first.");
+
+        string py = ResolvePythonExecutable(null, basePython)
+                    ?? throw new InvalidOperationException("No system Python 3.10+ found on PATH.");
+
+        string venvDir = Path.Combine(full, ".venv");
+        if (!Directory.Exists(venvDir))
+        {
+            log?.Report($"[Env] Creating isolated project virtual environment at {venvDir}...");
+            int rc = await RunProcessStreamingAsync(py, ["-m", "venv", venvDir], full, log, null, ct).ConfigureAwait(false);
+            if (rc != 0) return rc;
+        }
+
+        string venvPy = OperatingSystem.IsWindows()
+            ? Path.Combine(venvDir, "Scripts", "python.exe")
+            : Path.Combine(venvDir, "bin", "python");
+
+        log?.Report($"[Env] Installing project requirements into {venvDir}...");
+        return await RunProcessStreamingAsync(venvPy, ["-m", "pip", "install", "-r", reqPath], full, log, null, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>Executes VAE training, latent pre-caching, DiT training, or the full from-scratch pipeline live.</summary>
+    public static async Task<int> RunTrainingAsync(
+        TrainingRunOptions options,
+        IProgress<string>? log = null,
+        IProgress<TrainingTelemetryEvent>? telemetry = null,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        string dir = Path.GetFullPath(options.ProjectDirectory);
+        var profile = DitBlueprint.LoadProject(dir);
+
+        string py = ResolvePythonExecutable(dir, options.PythonExecutable)
+                    ?? throw new InvalidOperationException("Python not found. Run 'doctor' or create a project .venv first.");
+
+        string phase = options.Phase.Trim().ToLowerInvariant();
+        string rawDir = !string.IsNullOrWhiteSpace(options.RawImagesDirOverride)
+            ? Path.GetFullPath(options.RawImagesDirOverride)
+            : (string.IsNullOrWhiteSpace(profile.RawImagesDir) ? "" : Path.GetFullPath(profile.RawImagesDir));
+
+        if (phase is "vae" or "all" && profile.Mode == FoundryMode.CleanRoomScratch)
+        {
+            var vaeArgs = new List<string> { "train_vae_scratch.py", "--config", "dit_config.json", "--shards-dir", "shards", "--output-dir", "out" };
+            if (!string.IsNullOrWhiteSpace(rawDir)) { vaeArgs.Add("--raw-dir"); vaeArgs.Add(rawDir); }
+            if (options.ResolutionOverride > 0) { vaeArgs.Add("--resolution"); vaeArgs.Add(options.ResolutionOverride.ToString(CultureInfo.InvariantCulture)); }
+            if (options.MaxStepsOverride > 0) { vaeArgs.Add("--max-steps"); vaeArgs.Add(options.MaxStepsOverride.ToString(CultureInfo.InvariantCulture)); }
+            if (options.BatchSizeOverride > 0) { vaeArgs.Add("--batch-size"); vaeArgs.Add(options.BatchSizeOverride.ToString(CultureInfo.InvariantCulture)); }
+            if (options.SyntheticSmokeTest) vaeArgs.Add("--synthetic");
+
+            log?.Report($"[Train] Starting Phase 1 — Clean-Room KL-VAE ({profile.ModelName})...");
+            int rc = await RunProcessStreamingAsync(py, vaeArgs, dir, log, telemetry, ct).ConfigureAwait(false);
+            if (rc != 0 || phase == "vae") return rc;
+        }
+
+        if (phase is "precache" or "all" && profile.Mode == FoundryMode.HybridOpenLatent && !options.SyntheticSmokeTest)
+        {
+            int res = options.ResolutionOverride > 0
+                ? options.ResolutionOverride
+                : (profile.Stages.Count > 0 ? profile.Stages[Math.Clamp(options.Stage - 1, 0, profile.Stages.Count - 1)].Resolution : 256);
+            string latOut = $"latents_{res}";
+            var preArgs = new List<string> { "precache_latents.py", "--shards-dir", "shards", "--out-dir", latOut, "--resolution", res.ToString(CultureInfo.InvariantCulture) };
+            if (!string.IsNullOrWhiteSpace(rawDir)) { preArgs.Add("--raw-dir"); preArgs.Add(rawDir); }
+
+            log?.Report($"[Train] Pre-caching Hybrid latents at {res}px...");
+            int rc = await RunProcessStreamingAsync(py, preArgs, dir, log, telemetry, ct).ConfigureAwait(false);
+            if (rc != 0 || phase == "precache") return rc;
+        }
+
+        if (phase is "dit" or "all")
+        {
+            int stage = Math.Max(1, options.Stage);
+            var ditArgs = new List<string>
+            {
+                "train_dit_scratch.py",
+                "--config", "dit_config.json",
+                "--shards-dir", "shards",
+                "--output-dir", "out",
+                "--backend", profile.Backend == ComputeTarget.CloudTpuXla ? "tpu" : "cuda",
+                "--stage", stage.ToString(CultureInfo.InvariantCulture)
+            };
+
+            if (!string.IsNullOrWhiteSpace(rawDir)) { ditArgs.Add("--raw-dir"); ditArgs.Add(rawDir); }
+            if (profile.Mode == FoundryMode.HybridOpenLatent && !options.SyntheticSmokeTest)
+            {
+                int res = options.ResolutionOverride > 0
+                    ? options.ResolutionOverride
+                    : (profile.Stages.Count > 0 ? profile.Stages[Math.Clamp(stage - 1, 0, profile.Stages.Count - 1)].Resolution : 256);
+                ditArgs.Add("--latents-dir");
+                ditArgs.Add($"latents_{res}");
+            }
+            if (stage > 1)
+            {
+                string prev = Path.Combine(dir, "out", $"{profile.ModelName}_stage{stage - 1}_ema.safetensors");
+                if (File.Exists(prev)) { ditArgs.Add("--resume-from"); ditArgs.Add(prev); }
+            }
+            if (options.ResolutionOverride > 0) { ditArgs.Add("--resolution"); ditArgs.Add(options.ResolutionOverride.ToString(CultureInfo.InvariantCulture)); }
+            if (options.MaxStepsOverride > 0) { ditArgs.Add("--max-steps"); ditArgs.Add(options.MaxStepsOverride.ToString(CultureInfo.InvariantCulture)); }
+            if (options.BatchSizeOverride > 0) { ditArgs.Add("--batch-size"); ditArgs.Add(options.BatchSizeOverride.ToString(CultureInfo.InvariantCulture)); }
+            if (!string.IsNullOrWhiteSpace(options.ValidationPrompt)) { ditArgs.Add("--val-prompt"); ditArgs.Add(options.ValidationPrompt.Trim()); }
+            if (options.SyntheticSmokeTest) ditArgs.Add("--synthetic");
+
+            log?.Report($"[Train] Starting Phase 2 — Rectified Flow HavenDiT Stage {stage} ({profile.ModelName})...");
+            return await RunProcessStreamingAsync(py, ditArgs, dir, log, telemetry, ct).ConfigureAwait(false);
+        }
+
+        return 0;
+    }
+
+    /// <summary>Generates a brand-new PNG image using your trained from-scratch model.</summary>
+    public static async Task<string> RunGenerateAsync(
+        GenerateImageOptions options,
+        IProgress<string>? log = null,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        string dir = Path.GetFullPath(options.ProjectDirectory);
+        string py = ResolvePythonExecutable(dir, options.PythonExecutable)
+                    ?? throw new InvalidOperationException("Python not found. Run 'doctor' or configure .venv first.");
+
+        string outImg = string.IsNullOrWhiteSpace(options.OutputImagePath)
+            ? Path.Combine(dir, "out", "generated", $"gen_{DateTime.Now:yyyyMMdd_HHmmss}_s{options.Seed}.png")
+            : Path.GetFullPath(options.OutputImagePath);
+
+        var args = new List<string>
+        {
+            "generate.py",
+            "--config", "dit_config.json",
+            "--output-dir", "out",
+            "--prompt", options.Prompt,
+            "--out", outImg,
+            "--steps", Math.Clamp(options.Steps, 1, 200).ToString(CultureInfo.InvariantCulture),
+            "--cfg", options.CfgScale.ToString("0.##", CultureInfo.InvariantCulture),
+            "--seed", options.Seed.ToString(CultureInfo.InvariantCulture)
+        };
+        if (!string.IsNullOrWhiteSpace(options.NegativePrompt)) { args.Add("--negative"); args.Add(options.NegativePrompt); }
+        if (!string.IsNullOrWhiteSpace(options.DitCheckpointPath)) { args.Add("--dit-path"); args.Add(options.DitCheckpointPath); }
+        if (options.Resolution > 0) { args.Add("--resolution"); args.Add(options.Resolution.ToString(CultureInfo.InvariantCulture)); }
+
+        int rc = await RunProcessStreamingAsync(py, args, dir, log, null, ct).ConfigureAwait(false);
+        if (rc != 0) throw new InvalidOperationException($"Image generation failed with exit code {rc}.");
+        return outImg;
+    }
+
+    /// <summary>Parses a structured @@FORGE_JSON telemetry line emitted by training scripts.</summary>
+    public static TrainingTelemetryEvent? TryParseTelemetryLine(string? line)
+    {
+        if (string.IsNullOrWhiteSpace(line) || !line.StartsWith(ForgeJsonPrefix, StringComparison.Ordinal))
+            return null;
+
+        try
+        {
+            using var doc = JsonDocument.Parse(line.AsSpan(ForgeJsonPrefix.Length).ToString());
+            var r = doc.RootElement;
+            return new TrainingTelemetryEvent
+            {
+                EventType = r.TryGetProperty("event", out var ev) ? ev.GetString() ?? "step" : "step",
+                Phase = r.TryGetProperty("phase", out var ph) ? ph.GetString() ?? "dit" : "dit",
+                Stage = r.TryGetProperty("stage", out var st) && st.TryGetInt32(out int sv) ? sv : 0,
+                Step = r.TryGetProperty("step", out var sp) && sp.TryGetInt32(out int spv) ? spv : 0,
+                TotalSteps = r.TryGetProperty("total_steps", out var ts) && ts.TryGetInt32(out int tsv) ? tsv : 0,
+                Loss = r.TryGetProperty("loss", out var ls) && ls.TryGetDouble(out double lsv) ? lsv : 0.0,
+                LearningRate = r.TryGetProperty("lr", out var lr) && lr.TryGetDouble(out double lrv) ? lrv : 0.0,
+                StepsPerSec = r.TryGetProperty("steps_per_sec", out var sps) && sps.TryGetDouble(out double spsv) ? spsv : 0.0,
+                SampleImagePath = r.TryGetProperty("sample_image", out var si) ? si.GetString() ?? "" : "",
+                CheckpointPath = r.TryGetProperty("checkpoint", out var ck) ? ck.GetString() ?? "" : "",
+                Parameters = r.TryGetProperty("params", out var pr) && pr.TryGetInt64(out long prv) ? prv : 0
+            };
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static async Task<int> RunProcessStreamingAsync(
+        string executable,
+        IReadOnlyList<string> args,
+        string workingDir,
+        IProgress<string>? log,
+        IProgress<TrainingTelemetryEvent>? telemetry,
+        CancellationToken ct)
+    {
+        var psi = new ProcessStartInfo(executable)
+        {
+            WorkingDirectory = workingDir,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8
+        };
+        psi.Environment["PYTHONUNBUFFERED"] = "1";
+        foreach (string a in args) psi.ArgumentList.Add(a);
+
+        using var proc = Process.Start(psi) ?? throw new InvalidOperationException($"Failed to start '{executable}'.");
+
+        using var reg = ct.Register(() =>
+        {
+            try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
+        });
+
+        async Task PumpAsync(StreamReader reader, bool isErr)
+        {
+            while (await reader.ReadLineAsync().ConfigureAwait(false) is string line)
+            {
+                var ev = TryParseTelemetryLine(line);
+                if (ev is not null)
+                {
+                    telemetry?.Report(ev);
+                    if (ev.EventType == "step")
+                    {
+                        log?.Report($"[{ev.Phase.ToUpperInvariant()}{(ev.Stage > 0 ? $" S{ev.Stage}" : "")}] step {ev.Step}/{ev.TotalSteps} | loss={ev.Loss:0.00000} | lr={ev.LearningRate:0.##E-0} | {ev.StepsPerSec:0.00} step/s");
+                    }
+                    else if (ev.EventType == "done")
+                    {
+                        log?.Report($"[{ev.Phase.ToUpperInvariant()}] Complete -> {ev.CheckpointPath}");
+                    }
+                }
+                else
+                {
+                    log?.Report(isErr ? $"[stderr] {line}" : line);
+                }
+            }
+        }
+
+        Task tOut = PumpAsync(proc.StandardOutput, false);
+        Task tErr = PumpAsync(proc.StandardError, true);
+        await Task.WhenAll(tOut, tErr, proc.WaitForExitAsync(ct)).ConfigureAwait(false);
+        return proc.ExitCode;
+    }
+}

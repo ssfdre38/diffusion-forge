@@ -4,7 +4,7 @@ namespace DiffusionForge.Core;
 
 /// <summary>
 /// Zero-dependency IEEE-754 floating-point conversions (F32, F16, BF16) plus GGML Q8_0
-/// block quantization/dequantization and SLERP vector blending for diffusion tensor forging.
+/// block quantization/dequantization for SafeTensors packaging and native GGUF export.
 /// </summary>
 public static class ScalarMath
 {
@@ -141,7 +141,7 @@ public static class ScalarMath
         return dst;
     }
 
-    /// <summary>Dequantizes GGML Q8_0 byte blocks back into float[] for verification or merging.</summary>
+    /// <summary>Dequantizes GGML Q8_0 byte blocks back into float[] for verification.</summary>
     public static float[] DequantizeQ8_0(ReadOnlySpan<byte> rawBlocks, int elementCount)
     {
         float[] dst = new float[elementCount];
@@ -159,79 +159,5 @@ public static class ScalarMath
             }
         }
         return dst;
-    }
-
-    /// <summary>Blends two equal-length float vectors using Linear or Spherical Linear Interpolation (SLERP).</summary>
-    public static float[] BlendVectors(ReadOnlySpan<float> a, ReadOnlySpan<float> b, double alpha, MergeMethod method)
-    {
-        if (a.Length != b.Length)
-        {
-            throw new InvalidOperationException($"Vector length mismatch ({a.Length} vs {b.Length}).");
-        }
-
-        float t = Math.Clamp((float)alpha, 0f, 1f);
-        float[] result = new float[a.Length];
-
-        if (t <= 0.000001f)
-        {
-            a.CopyTo(result);
-            return result;
-        }
-        if (t >= 0.999999f)
-        {
-            b.CopyTo(result);
-            return result;
-        }
-
-        if (method == MergeMethod.LinearWeightedSum || a.Length < 4)
-        {
-            float omt = 1.0f - t;
-            for (int i = 0; i < a.Length; i++)
-            {
-                result[i] = omt * a[i] + t * b[i];
-            }
-            return result;
-        }
-
-        // SLERP preserving norm magnitude interpolation for smooth weight blending
-        double dot = 0.0, normASq = 0.0, normBSq = 0.0;
-        for (int i = 0; i < a.Length; i++)
-        {
-            double va = a[i];
-            double vb = b[i];
-            dot += va * vb;
-            normASq += va * va;
-            normBSq += vb * vb;
-        }
-
-        double normA = Math.Sqrt(normASq);
-        double normB = Math.Sqrt(normBSq);
-        if (normA < 1e-8 || normB < 1e-8)
-        {
-            float omt = 1.0f - t;
-            for (int i = 0; i < a.Length; i++) result[i] = omt * a[i] + t * b[i];
-            return result;
-        }
-
-        double cosOmega = Math.Clamp(dot / (normA * normB), -1.0, 1.0);
-        if (Math.Abs(cosOmega) > 0.9995)
-        {
-            float omt = 1.0f - t;
-            for (int i = 0; i < a.Length; i++) result[i] = omt * a[i] + t * b[i];
-            return result;
-        }
-
-        double omega = Math.Acos(cosOmega);
-        double sinOmega = Math.Sin(omega);
-        double targetNorm = (1.0 - t) * normA + t * normB;
-        double scaleA = Math.Sin((1.0 - t) * omega) / sinOmega * (targetNorm / normA);
-        double scaleB = Math.Sin(t * omega) / sinOmega * (targetNorm / normB);
-
-        for (int i = 0; i < a.Length; i++)
-        {
-            result[i] = (float)(scaleA * a[i] + scaleB * b[i]);
-        }
-
-        return result;
     }
 }

@@ -298,7 +298,10 @@ public static class GgufDiffusionExporter
         DiffusionArch.Wan => "wan",
         DiffusionArch.Ltx2 => "ltx",
         DiffusionArch.HavenDit => "haven_dit",
-        _ => "sdxl"
+        DiffusionArch.HavenVae => "haven_vae",
+        DiffusionArch.HavenTextEncoder => "haven_text",
+        DiffusionArch.HavenBundle => "haven_bundle",
+        _ => "haven_dit"
     };
 
     private static void WriteGgufString(BinaryWriter bw, string text)

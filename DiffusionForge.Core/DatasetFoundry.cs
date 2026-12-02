@@ -530,6 +530,63 @@ public static class DatasetFoundry
         return summary;
     }
 
+    /// <summary>
+    /// Zero-VLM fallback captioner: generates clean descriptive .txt sidecars from subfolder + filename tokens
+    /// so users can train a brand-new image model immediately from labeled folders without running a vision server.
+    /// </summary>
+    public static async Task<(int Written, int SkippedExisting)> GenerateFallbackCaptionsAsync(
+        string directory,
+        bool overwriteExisting = false,
+        CancellationToken ct = default)
+    {
+        string dir = Path.GetFullPath(directory);
+        if (!Directory.Exists(dir)) throw new DirectoryNotFoundException($"Directory not found: {dir}");
+
+        string[] images = Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories)
+            .Where(f => Path.GetExtension(f).ToLowerInvariant() is ".png" or ".jpg" or ".jpeg" or ".webp" or ".bmp")
+            .OrderBy(f => f, StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+
+        int written = 0, skipped = 0;
+        foreach (string img in images)
+        {
+            ct.ThrowIfCancellationRequested();
+            string txt = Path.ChangeExtension(img, ".txt");
+            if (!overwriteExisting && File.Exists(txt) && new FileInfo(txt).Length > 0)
+            {
+                skipped++;
+                continue;
+            }
+
+            string relDir = Path.GetRelativePath(dir, Path.GetDirectoryName(img) ?? dir);
+            var parts = new List<string>();
+            if (!string.IsNullOrWhiteSpace(relDir) && relDir != ".")
+            {
+                string cleanFolder = CleanCaptionTokens(relDir.Replace('\\', ' ').Replace('/', ' '));
+                if (!string.IsNullOrWhiteSpace(cleanFolder)) parts.Add(cleanFolder);
+            }
+            string cleanStem = CleanCaptionTokens(Path.GetFileNameWithoutExtension(img));
+            if (!string.IsNullOrWhiteSpace(cleanStem)) parts.Add(cleanStem);
+
+            string caption = parts.Count > 0 ? string.Join(", ", parts) : "training image";
+            await File.WriteAllTextAsync(txt, caption, Utf8NoBom, ct).ConfigureAwait(false);
+            written++;
+        }
+
+        return (written, skipped);
+    }
+
+    private static string CleanCaptionTokens(string raw)
+    {
+        var tokens = raw
+            .Replace('_', ' ')
+            .Replace('-', ' ')
+            .Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Where(t => !t.All(char.IsDigit)) // strip pure numeric counters like 0001
+            .ToArray();
+        return string.Join(' ', tokens).ToLowerInvariant();
+    }
+
     private static async Task<string> ComputeSha256HexAsync(string path, CancellationToken ct)
     {
         using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 128 * 1024, useAsync: true);

@@ -351,6 +351,10 @@ public static partial class CheckpointInspector
 
         if (name.StartsWith("first_stage_model.", StringComparison.OrdinalIgnoreCase) ||
             name.StartsWith("vae.", StringComparison.OrdinalIgnoreCase) ||
+            name.StartsWith("encoder.", StringComparison.OrdinalIgnoreCase) ||
+            name.StartsWith("decoder.", StringComparison.OrdinalIgnoreCase) ||
+            name.StartsWith("quant_conv.", StringComparison.OrdinalIgnoreCase) ||
+            name.StartsWith("post_quant_conv.", StringComparison.OrdinalIgnoreCase) ||
             name.Contains(".vae.", StringComparison.OrdinalIgnoreCase))
         {
             return ComponentKind.Vae;
@@ -361,6 +365,8 @@ public static partial class CheckpointInspector
             name.StartsWith("text_encoders.", StringComparison.OrdinalIgnoreCase) ||
             name.StartsWith("text_encoder.", StringComparison.OrdinalIgnoreCase) ||
             name.StartsWith("text_model.", StringComparison.OrdinalIgnoreCase) ||
+            name.StartsWith("token_emb.", StringComparison.OrdinalIgnoreCase) ||
+            name.StartsWith("pos_emb.", StringComparison.OrdinalIgnoreCase) ||
             name.StartsWith("clip_l.", StringComparison.OrdinalIgnoreCase) ||
             name.StartsWith("clip_g.", StringComparison.OrdinalIgnoreCase) ||
             name.StartsWith("t5xxl.", StringComparison.OrdinalIgnoreCase))
@@ -368,7 +374,8 @@ public static partial class CheckpointInspector
             return ComponentKind.TextEncoder;
         }
 
-        if (name.StartsWith("model.diffusion_model.", StringComparison.OrdinalIgnoreCase) ||
+        if (name.StartsWith("dit.", StringComparison.OrdinalIgnoreCase) ||
+            name.StartsWith("model.diffusion_model.", StringComparison.OrdinalIgnoreCase) ||
             name.StartsWith("diffusion_model.", StringComparison.OrdinalIgnoreCase) ||
             name.StartsWith("unet.", StringComparison.OrdinalIgnoreCase) ||
             name.StartsWith("double_blocks.", StringComparison.OrdinalIgnoreCase) ||
@@ -473,6 +480,9 @@ public static partial class CheckpointInspector
                 "wan" => DiffusionArch.Wan,
                 "ltx" or "ltx2" => DiffusionArch.Ltx2,
                 "haven_dit" or "haven_dit_rf" or "havendit" => DiffusionArch.HavenDit,
+                "haven_vae" or "havenvae" => DiffusionArch.HavenVae,
+                "haven_text" or "haventextencoder" => DiffusionArch.HavenTextEncoder,
+                "haven_bundle" or "havenbundle" => DiffusionArch.HavenBundle,
                 _ => DiffusionArch.Unknown
             };
             if (mapped != DiffusionArch.Unknown) return mapped;
@@ -480,18 +490,21 @@ public static partial class CheckpointInspector
 
         if (metadata.TryGetValue("modelspec.architecture", out string? specArch))
         {
+            if (specArch.Contains("haven_bundle", StringComparison.OrdinalIgnoreCase)) return DiffusionArch.HavenBundle;
             if (specArch.Contains("haven_dit", StringComparison.OrdinalIgnoreCase)) return DiffusionArch.HavenDit;
+            if (specArch.Contains("haven_vae", StringComparison.OrdinalIgnoreCase)) return DiffusionArch.HavenVae;
+            if (specArch.Contains("haven_text", StringComparison.OrdinalIgnoreCase)) return DiffusionArch.HavenTextEncoder;
             if (specArch.Contains("flux", StringComparison.OrdinalIgnoreCase)) return DiffusionArch.Flux1;
             if (specArch.Contains("sd3", StringComparison.OrdinalIgnoreCase)) return DiffusionArch.Sd3;
             if (specArch.Contains("sdxl", StringComparison.OrdinalIgnoreCase)) return DiffusionArch.Sdxl;
         }
 
-        if (tensors.Any(t => t.Name.StartsWith("patch_embed.", StringComparison.OrdinalIgnoreCase)) &&
-            tensors.Any(t => t.Name.StartsWith("final_layer.", StringComparison.OrdinalIgnoreCase)) &&
-            tensors.Any(t => t.Name.StartsWith("blocks.", StringComparison.OrdinalIgnoreCase)))
-        {
-            return DiffusionArch.HavenDit;
-        }
+        bool hasDit = tensors.Any(t => t.Name.Contains("patch_embed.", StringComparison.OrdinalIgnoreCase)) &&
+                      tensors.Any(t => t.Name.Contains("final_layer.", StringComparison.OrdinalIgnoreCase));
+        bool hasCleanVae = tensors.Any(t => t.Name.Contains("vae.", StringComparison.OrdinalIgnoreCase) || t.Name.StartsWith("encoder.", StringComparison.OrdinalIgnoreCase));
+        if (hasDit && hasCleanVae) return DiffusionArch.HavenBundle;
+        if (hasDit) return DiffusionArch.HavenDit;
+        if (hasCleanVae && tensors.Any(t => t.Name.Contains("quant_conv.", StringComparison.OrdinalIgnoreCase))) return DiffusionArch.HavenVae;
 
         bool hasDoubleBlocks = tensors.Any(t => t.Name.Contains("double_blocks.", StringComparison.OrdinalIgnoreCase));
         bool hasSingleBlocks = tensors.Any(t => t.Name.Contains("single_blocks.", StringComparison.OrdinalIgnoreCase));
@@ -546,7 +559,7 @@ public static partial class CheckpointInspector
                 return PredictionType.Epsilon;
         }
 
-        return arch is DiffusionArch.Flux1 or DiffusionArch.Flux2 or DiffusionArch.Sd3 or DiffusionArch.Wan or DiffusionArch.Ltx2 or DiffusionArch.HavenDit
+        return arch is DiffusionArch.Flux1 or DiffusionArch.Flux2 or DiffusionArch.Sd3 or DiffusionArch.Wan or DiffusionArch.Ltx2 or DiffusionArch.HavenDit or DiffusionArch.HavenBundle
             ? PredictionType.FlowMatching
             : PredictionType.Epsilon;
     }

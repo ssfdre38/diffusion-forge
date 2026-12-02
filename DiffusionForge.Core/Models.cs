@@ -1,11 +1,23 @@
-using System.Runtime.CompilerServices;
-
 namespace DiffusionForge.Core;
 
-/// <summary>Detected diffusion checkpoint model family compatible with Haven Diffusion / sd.cpp / diffusers.</summary>
+/// <summary>Training architecture mode for building a brand-new image model from scratch.</summary>
+public enum FoundryMode
+{
+    /// <summary>100% clean-room from scratch: trains your own KL-VAE + Tokenizer + Text Transformer + Rectified Flow DiT using ONLY your training images (zero pretrained weights).</summary>
+    CleanRoomScratch,
+
+    /// <summary>Trains a brand-new Rectified Flow DiT generator from scratch while using a frozen open latent VAE + T5/CLIP encoder for faster 512px/1024px convergence.</summary>
+    HybridOpenLatent
+}
+
+/// <summary>Detected image model architecture inside a SafeTensors or GGUF weight file.</summary>
 public enum DiffusionArch
 {
     Unknown,
+    HavenDit,
+    HavenVae,
+    HavenTextEncoder,
+    HavenBundle,
     Sd15,
     Sd21,
     Sdxl,
@@ -14,11 +26,10 @@ public enum DiffusionArch
     Flux1,
     Flux2,
     Wan,
-    Ltx2,
-    HavenDit
+    Ltx2
 }
 
-/// <summary>Functional component role inside a bundled diffusion checkpoint.</summary>
+/// <summary>Functional component role inside a trained model or packaged bundle.</summary>
 public enum ComponentKind
 {
     Backbone,
@@ -29,7 +40,7 @@ public enum ComponentKind
     Other
 }
 
-/// <summary>Spatial/attention block group used for block-weighted checkpoint merging.</summary>
+/// <summary>Spatial/transformer block grouping for tensor inspection.</summary>
 public enum BackboneBlockGroup
 {
     NonBackbone,
@@ -40,7 +51,7 @@ public enum BackboneBlockGroup
     Single
 }
 
-/// <summary>Noise prediction parameterization recorded in checkpoint metadata.</summary>
+/// <summary>Noise/velocity parameterization recorded in model metadata.</summary>
 public enum PredictionType
 {
     Auto,
@@ -49,7 +60,7 @@ public enum PredictionType
     FlowMatching
 }
 
-/// <summary>Target floating-point storage format for SafeTensors checkpoint forging.</summary>
+/// <summary>Target floating-point storage format for SafeTensors model packaging.</summary>
 public enum ScalarPrecision
 {
     Preserve,
@@ -58,7 +69,7 @@ public enum ScalarPrecision
     Bf16
 }
 
-/// <summary>Target quantization format when exporting native GGUF files for haven-diffusion / sd.cpp.</summary>
+/// <summary>Target quantization format when exporting native GGUF v3 weights.</summary>
 public enum GgufQuantType
 {
     F32 = 0,
@@ -67,14 +78,14 @@ public enum GgufQuantType
     BF16 = 30
 }
 
-/// <summary>Training compute target for full checkpoint / DreamBooth training bundles.</summary>
+/// <summary>Training compute target for from-scratch model training.</summary>
 public enum ComputeTarget
 {
-    CudaDiffusers,
+    LocalGpuOrCpu,
     CloudTpuXla
 }
 
-/// <summary>Container format detected during binary header inspection.</summary>
+/// <summary>Container format detected during zero-copy binary header inspection.</summary>
 public enum ContainerFormat
 {
     Unknown,
@@ -106,7 +117,7 @@ public sealed record CheckpointTensorInfo
     }
 }
 
-/// <summary>Per-component parameter and byte rollup inside a checkpoint.</summary>
+/// <summary>Per-component parameter and byte rollup inside a trained model.</summary>
 public sealed record ComponentSummary(
     ComponentKind Component,
     int TensorCount,
@@ -114,7 +125,7 @@ public sealed record ComponentSummary(
     long TotalBytes,
     string PrimaryDtype);
 
-/// <summary>Full zero-copy binary inspection report for a diffusion checkpoint or standalone component.</summary>
+/// <summary>Zero-copy binary inspection report for a SafeTensors or GGUF model file.</summary>
 public sealed record CheckpointInspectionReport
 {
     public required string FilePath { get; init; }
@@ -140,68 +151,7 @@ public sealed record CheckpointInspectionReport
     public IReadOnlyList<CheckpointTensorInfo> Tensors { get; init; } = Array.Empty<CheckpointTensorInfo>();
 }
 
-/// <summary>One LoRA adapter entry to permanently bake into base diffusion weights.</summary>
-public sealed record LoraBakeSpec
-{
-    public required string LoraPath { get; init; }
-    public double Strength { get; init; } = 1.0;
-}
-
-/// <summary>Interpolation algorithm used when blending two diffusion checkpoints.</summary>
-public enum MergeMethod
-{
-    LinearWeightedSum,
-    Slerp
-}
-
-/// <summary>Per-component / per-block blend weights (0.0 = 100% Model A, 1.0 = 100% Model B).</summary>
-public sealed record BlockWeightProfile
-{
-    public double BaseAlpha { get; init; } = 0.5;
-    public double InputBlocksAlpha { get; init; } = 0.5;
-    public double MiddleBlockAlpha { get; init; } = 0.5;
-    public double OutputBlocksAlpha { get; init; } = 0.5;
-    public double TextEncoderAlpha { get; init; } = 0.5;
-    public double VaeAlpha { get; init; } = 0.0;
-    public MergeMethod Method { get; init; } = MergeMethod.LinearWeightedSum;
-}
-
-/// <summary>Unified recipe for pruning, precision casting, VAE/encoder swapping, block merging, and LoRA baking.</summary>
-public sealed record CheckpointForgeRecipe
-{
-    public required string PrimaryCheckpointPath { get; init; }
-    public required string OutputPath { get; init; }
-    public string? SecondaryCheckpointPath { get; init; }
-    public BlockWeightProfile MergeWeights { get; init; } = new();
-    public IReadOnlyList<LoraBakeSpec> LorasToBake { get; init; } = Array.Empty<LoraBakeSpec>();
-    public string? SwapVaePath { get; init; }
-    public string? SwapClipLPath { get; init; }
-    public bool PruneEmaWeights { get; init; } = true;
-    public bool IncludeVae { get; init; } = true;
-    public bool IncludeTextEncoders { get; init; } = true;
-    public ScalarPrecision TargetPrecision { get; init; } = ScalarPrecision.Bf16;
-    public bool KeepVaeFp32 { get; init; } = true;
-    public bool KeepNormsFp32 { get; init; } = false;
-    public PredictionType PredictionOverride { get; init; } = PredictionType.Auto;
-    public string? CheckpointName { get; init; }
-}
-
-/// <summary>Execution telemetry produced after forging a SafeTensors checkpoint.</summary>
-public sealed record CheckpointForgeSummary
-{
-    public required string OutputPath { get; init; }
-    public long OutputFileBytes { get; init; }
-    public int WrittenTensors { get; init; }
-    public int PrunedEmaTensors { get; init; }
-    public long PrunedEmaBytes { get; init; }
-    public int MergedTensors { get; init; }
-    public int SwappedVaeTensors { get; init; }
-    public int BakedLoraTargets { get; init; }
-    public DiffusionArch OutputArchitecture { get; init; }
-    public IReadOnlyList<string> Notes { get; init; } = Array.Empty<string>();
-}
-
-/// <summary>Options controlling native C# GGUF export for haven-diffusion / sd.cpp.</summary>
+/// <summary>Options controlling constant-RAM 2-pass native C# GGUF v3 export.</summary>
 public sealed record GgufExportOptions
 {
     public required string InputSafeTensorsPath { get; init; }
@@ -213,7 +163,7 @@ public sealed record GgufExportOptions
     public string? ModelName { get; init; }
 }
 
-/// <summary>Result summary from native GGUF diffusion export.</summary>
+/// <summary>Result summary from native GGUF v3 export.</summary>
 public sealed record GgufExportSummary
 {
     public required string OutputPath { get; init; }
@@ -222,54 +172,4 @@ public sealed record GgufExportSummary
     public int QuantizedTensors { get; init; }
     public string ArchTag { get; init; } = "";
     public GgufQuantType EffectiveQuant { get; init; }
-}
-
-/// <summary>Full checkpoint / DreamBooth training specification emitted for CUDA or Cloud TPU v5e/v6e.</summary>
-public sealed record CheckpointTrainProfile
-{
-    public required string ModelName { get; init; }
-    public DiffusionArch Architecture { get; init; } = DiffusionArch.Sdxl;
-    public ComputeTarget Backend { get; init; } = ComputeTarget.CudaDiffusers;
-    public string PretrainedModelId { get; init; } = "stabilityai/stable-diffusion-xl-base-1.0";
-    public string InstancePrompt { get; init; } = "photo of ohwx person";
-    public string ClassPrompt { get; init; } = "photo of a person";
-    public bool UsePriorPreservation { get; init; } = true;
-    public double PriorLossWeight { get; init; } = 1.0;
-    public bool TrainTextEncoder { get; init; } = false;
-    public PredictionType Prediction { get; init; } = PredictionType.Epsilon;
-    public int Resolution { get; init; } = 1024;
-    public int BatchSize { get; init; } = 2;
-    public int GradientAccumulation { get; init; } = 4;
-    public int MaxTrainSteps { get; init; } = 1200;
-    public double LearningRate { get; init; } = 2e-6;
-    public double TextEncoderLr { get; init; } = 5e-7;
-    public string MixedPrecision { get; init; } = "bf16";
-    public bool GradientCheckpointing { get; init; } = true;
-    public string OutputDir { get; init; } = "./forged_checkpoint";
-    public string GcpProjectId { get; init; } = "";
-    public string GcpZone { get; init; } = "us-east5-b";
-    public string TpuAcceleratorType { get; init; } = "v6e-4";
-    public string GcsBucketUri { get; init; } = "";
-    public bool UseSpotTpu { get; init; } = true;
-
-    public int TpuChipCount => TpuAcceleratorType.Trim().Split('-').LastOrDefault() is string s && int.TryParse(s, out int chips) && chips > 0 ? chips : 4;
-    public int EffectiveBatchSize => Math.Max(1, BatchSize) * Math.Max(1, GradientAccumulation) * (Backend == ComputeTarget.CloudTpuXla ? TpuChipCount : 1);
-}
-
-/// <summary>Emitted training scripts and documentation bundle.</summary>
-public sealed record EmittedTrainingBundle
-{
-    public required string OutputDirectory { get; init; }
-    public required CheckpointTrainProfile Profile { get; init; }
-    public IReadOnlyDictionary<string, string> Files { get; init; } = new Dictionary<string, string>();
-}
-
-/// <summary>Telemetry snapshot from a live haven-diffusion / sd-server instance.</summary>
-public sealed record HavenDiffusionTelemetry
-{
-    public required string ServerUrl { get; init; }
-    public bool IsReachable { get; init; }
-    public string? ActiveModel { get; init; }
-    public string? ErrorMessage { get; init; }
-    public IReadOnlyList<string> Models { get; init; } = Array.Empty<string>();
 }

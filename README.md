@@ -1,41 +1,54 @@
 # Diffusion Forge
 
-**Zero-Dependency From-Scratch Image Model Foundry & Streaming Checkpoint Workbench (.NET 10)**
+**Zero-Dependency From-Scratch Image Model Studio (.NET 10)**
 
-Sibling tool to `model-studio-ide` (LLMs) and `lora-forge` (LoRA datasets & adapters), dedicated to **curating datasets at scale, training clean-room Rectified Flow DiT image models from scratch, and engineering full diffusion checkpoints** for `haven-diffusion` / `sd.cpp` / Diffusers.
+Build a **brand-new image generation model completely from scratch using your own training images** — without downloading someone else's pretrained checkpoint or gluing five separate tools together.
 
-## Core Capabilities
+Sibling pillar alongside `model-studio-ide` (LLMs) and `lora-forge` (LoRA adapters), dedicated 100% to **from-scratch image model creation**.
 
-### From-Scratch Image Model Foundry
-- **Scale Dataset Curator & WebDataset `.tar` Sharder (`curate`)**: Zero-dependency binary image header + EOF truncation auditor (`PNG` `IHDR`/`IEND`/`acTL`, `JPEG` `SOF`/`EXIF`/`FFD9`, `WebP` `VP8`/`VP8L`/`VP8X`, `BMP`; rejects corrupt, truncated, low-res, extreme-aspect, and animated files), parallel SHA-256 deduplication, 64px aspect-ratio bucketing, and streaming POSIX `ustar` `.tar` shard packing with `dataset_manifest.json`.
-- **Local Vision Shard Auto-Captioner (`caption`)**: Speaks natively to `haven-server` (Gemma 4 / Ava 4.5 single-file SigLIP via `/health` + `/v1/models` + `/v1/chat/completions`), Ollama, and OpenAI Vision endpoints with `DenseProse` / `ShortTags` styles, refusal filtering, Gemma 4 thought-tag stripping, 1-image preview testing, and resumable batch captioning.
-- **Rectified Flow Latent DiT Architect (`blueprint`, `emit-scratch`)**: Exact parameter, forward GFLOPs (`256px`/`512px`/`1024px`), and BF16/Q8/AdamW+EMA budget calculator across `Tiny` (~50M) → `XL` (~1.6B) presets. Emits a complete, self-contained training foundry:
-  - `model_dit.py` — Clean-room `HavenDiT` (2D Axial RoPE, Per-Head QK-RMSNorm, Cross-Attention, SwiGLU, adaLN-Zero, and built-in Rectified Flow Euler CFG sampler) with exact 1:1 parameter parity to `DitBlueprint`.
-  - `precache_latents.py` — Streams WebDataset `.tar` shards through frozen 16-ch FLUX / 4-ch SDXL VAEs + T5/CLIP text encoders into packed BF16 `.pt` latent shards (with optional `gsutil` upload).
-  - `train_dit_scratch.py` — Unified CUDA (`BF16`) and Cloud TPU `v5e`/`v6e` (`torch_xla` `xmp.spawn`) Rectified Flow trainer with Logit-Normal `t`, CFG caption dropout, EMA, progressive `256 -> 512 -> 1024` resolution stage handoff, `--synthetic` zero-dataset smoke mode, and `HavenDit` EMA SafeTensors export.
+## The 5-Step From-Scratch Workflow
 
-### Streaming Checkpoint Workbench
-- **Zero-Copy Checkpoint Inspector (`inspect`)**: Parses SafeTensors and GGUF v2/v3 headers without loading multi-GB payloads; classifies `SD 1.5`, `SD 2.1`, `SDXL`, `PonyXL`, `SD3`, `FLUX.1`, `Wan`, `LTX-2`, and `HavenDit`.
-- **Streaming Checkpoint Surgeon (`forge`)**: Strips bloated `model_ema.*` weights, casts `F32`/`F16`/`BF16` with FP32 VAE/Norm precision guards, and swaps external VAE/CLIP SafeTensors cleanly.
-- **Block-Weighted Merger & LoRA Baker (`merge`, `bake-lora`)**: Linear or SLERP block-weighted checkpoint merging and exact permanent LoRA baking (`W' = W + strength * (alpha / r) * (Up @ Down)`).
-- **Constant-RAM 2-Pass Native GGUF v3 Exporter (`export-gguf`)**: Streams one tensor at a time directly from SafeTensors to GGML `Q8_0`/`BF16`/`F16`/`F32` with 32-byte alignment and F16 precision guards on `conv_in`/`conv_out`/`patch_embed`/`time_embed`/`t_embedder`/`final_layer`/`norm`/VAE tensors.
-- **Architecture-Accurate Full Checkpoint Fine-Tuner (`emit`)**: Emits CUDA (`diffusers` + `accelerate`) and multi-chip Cloud TPU (`torch_xla` disjoint per-chip sharding) trainers for `SD 1.5`, `SDXL`/`PonyXL` (dual CLIP + `added_cond_kwargs`), and `FLUX.1` (`FluxTransformer2DModel` + Rectified Flow velocity matching).
+1. **New Model & Setup (`init`, `blueprint`, `doctor`, `setup-venv`)**:
+   - **100% Clean-Room Mode (Default — Zero Pretrained Weights Anywhere!)**: Trains your own **Clean-Room KL-VAE** (`model_vae.py`), **Dataset Tokenizer + Text Transformer** (`model_text.py`), and **Rectified Flow Latent DiT** (`model_dit.py`: 2D Axial RoPE, QK-RMSNorm, SwiGLU, Cross-Attention, adaLN-Zero) strictly from your training images using only `torch`, `torchvision`, `safetensors`, and `pillow`.
+   - **Hybrid Open-Latent Mode**: Trains a brand-new Rectified Flow DiT generator from scratch while optionally pairing a frozen open 16-ch FLUX / 4-ch SDXL VAE + T5/CLIP encoder for faster 512px/1024px convergence on GPU or Cloud TPU `v6e`.
+   - Size presets from **Micro (~27M DiT / 42.6M owned, 128px→256px single-GPU starter)** up to **XL (~1.6B DiT, 256px→512px→1024px)**.
+   - Built-in **Environment Doctor** + one-click isolated project `.venv` setup.
+
+2. **Training Images (`caption`, `curate`)**:
+   - Parallel binary image header + EOF truncation auditor (`PNG` `IHDR`/`IEND`/`acTL`, `JPEG` `SOF`/EXIF/`FFD9`, `WebP`, `BMP`), SHA-256 deduplication, 64px aspect-ratio bucketing, and streaming **POSIX `ustar` `.tar` WebDataset sharding**.
+   - **Instant zero-server filename/folder captioning** (`--fallback-from-filenames`) OR local Vision LLM auto-captioning via `haven-server` (Gemma 4 / Ava 4.5 SigLIP), Ollama, or OpenAI Vision.
+
+3. **Train From Scratch (`train`)**:
+   - Launches and supervises **Phase 1 (Clean-Room KL-VAE)** and **Phase 2 (Rectified Flow `HavenDiT` + `CleanRoomTextEncoder`)** directly from inside the WPF Studio or CLI.
+   - Live step/loss/speed/LR KPIs, native WPF **Live Loss Curve**, and **Live Decoded Sample Preview PNGs** showing your brand-new model learning to draw images from noise in real time.
+
+4. **Generate & Test (`generate`)**:
+   - Prompt your newly trained model directly inside the app or CLI via built-in Rectified Flow Euler CFG sampling (`generate.py`) and inspect rendered PNGs immediately.
+
+5. **Package & Export (`package`, `inspect`, `export-gguf`)**:
+   - Streams your trained `HavenDiT` EMA + `CleanRoomVAE` + `CleanRoomTextEncoder` + `tokenizer.json` into a single portable **`HavenBundle` `.safetensors`** file (zero-copy inspectable) and optionally exports constant-RAM 2-pass **Native GGUF v3 (`Q8_0`/`BF16`/`F16`/`F32`)** with float precision guards.
 
 ## Quick Start
 
 ```bash
-dotnet run                                                      # Launch 7-tab WPF Workbench (Windows)
-dotnet run -- test                                              # Run full unit test suite (16 tests)
+dotnet run                                                          # Launch 5-tab WPF Studio (Windows)
+dotnet run -- test                                                  # Run unit test suite (11 tests)
 
-# From-Scratch Image Model Foundry
-dotnet run -- caption ./raw_images --endpoint http://127.0.0.1:11436 --style dense
-dotnet run -- curate ./raw_images ./shards --res 512 --min-side 256 --shard-size 1000
-dotnet run -- blueprint --preset b --vae flux16 --te t5base
-dotnet run -- emit-scratch ./my_dit_foundry --preset b --backend tpu --name haven_dit_v1
+# 1. Initialize a 100% Clean-Room Micro image model project
+dotnet run -- init ./my_model --name my_model --mode clean-room --preset micro
 
-# Streaming Checkpoint Workbench
-dotnet run -- inspect model.safetensors
-dotnet run -- forge in.safetensors out.safetensors --precision bf16
-dotnet run -- bake-lora base.safetensors lora.safetensors baked.safetensors --strength 0.85
-dotnet run -- export-gguf baked.safetensors model-q8_0.gguf --quant q8_0
+# 2. Check local Python / PyTorch / GPU readiness (or bootstrap isolated .venv)
+dotnet run -- doctor --project ./my_model
+dotnet run -- setup-venv ./my_model
+
+# 3. Caption & pack your training images into WebDataset .tar shards
+dotnet run -- caption ./raw_images --fallback-from-filenames
+dotnet run -- curate ./raw_images ./my_model/shards --res 128 --min-side 128
+
+# 4. Train your brand-new VAE + Text Encoder + Rectified Flow DiT from scratch!
+dotnet run -- train ./my_model --phase all
+
+# 5. Generate new images from your brand-new model & package it cleanly
+dotnet run -- generate ./my_model --prompt "your prompt here" --out ./my_model/out/sample.png
+dotnet run -- package ./my_model ./my_model/out/my_model_bundle.safetensors --gguf ./my_model/out/my_model-q8_0.gguf
 ```
