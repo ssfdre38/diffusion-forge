@@ -380,7 +380,7 @@ public static class ScratchDitEmitter
                     canvas.paste(im_o, (i * w, 0))
                     canvas.paste(im_r, (i * w, h))
                 canvas.save(out_path)
-                return str(out_path)
+                return str(out_path.resolve())
 
 
             def main() -> None:
@@ -501,7 +501,7 @@ public static class ScratchDitEmitter
                     "diffusion.source_architecture": "HavenVae",
                     "haven_vae.config_json": json.dumps(vae_cfg.to_dict()),
                 })
-                emit_event({"event": "done", "phase": "vae", "checkpoint": str(vae_path), "scaling_factor": vae_cfg.scaling_factor})
+                emit_event({"event": "done", "phase": "vae", "checkpoint": str(vae_path.resolve()), "scaling_factor": vae_cfg.scaling_factor})
 
 
             if __name__ == "__main__":
@@ -934,27 +934,37 @@ public static class ScratchDitEmitter
             cfg_scale: float = 5.0,
             seed: int = 42,
         ) -> torch.Tensor:
-            device = cond_embeds.device
-            dtype = cond_embeds.dtype
+            param = next(model.parameters())
+            device = param.device
+            model_dtype = param.dtype
+            cond_embeds = cond_embeds.to(device=device, dtype=model_dtype)
             gen = torch.Generator(device="cpu").manual_seed(seed)
-            x = torch.randn(shape, generator=gen, dtype=torch.float32).to(device=device, dtype=dtype)
+            x = torch.randn(shape, generator=gen, dtype=torch.float32).to(device=device, dtype=model_dtype)
             b = shape[0]
             if uncond_embeds is None:
                 uncond_embeds = torch.zeros_like(cond_embeds)
+            else:
+                uncond_embeds = uncond_embeds.to(device=device, dtype=model_dtype)
+            if cond_mask is not None:
+                cond_mask = cond_mask.to(device=device)
             if uncond_mask is None and cond_mask is not None:
                 uncond_mask = torch.zeros_like(cond_mask)
+            elif uncond_mask is not None:
+                uncond_mask = uncond_mask.to(device=device)
 
+            use_cuda_amp = device.type == "cuda" and model_dtype == torch.float32
             ts = torch.linspace(1.0, 0.0, steps + 1, device=device, dtype=torch.float32)
             for i in range(steps):
                 t_cur = ts[i].expand(b)
                 dt = ts[i] - ts[i + 1]
-                if cfg_scale > 1.0:
-                    v_cond = model(x, t_cur, cond_embeds, cond_mask)
-                    v_uncond = model(x, t_cur, uncond_embeds, uncond_mask)
-                    v = v_uncond + cfg_scale * (v_cond - v_uncond)
-                else:
-                    v = model(x, t_cur, cond_embeds, cond_mask)
-                x = (x.float() - dt * v.float()).to(dtype)
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_cuda_amp):
+                    if cfg_scale > 1.0:
+                        v_cond = model(x, t_cur, cond_embeds, cond_mask)
+                        v_uncond = model(x, t_cur, uncond_embeds, uncond_mask)
+                        v = v_uncond + cfg_scale * (v_cond - v_uncond)
+                    else:
+                        v = model(x, t_cur, cond_embeds, cond_mask)
+                x = (x.float() - dt * v.float()).to(model_dtype)
             return x
         """;
 
@@ -1202,7 +1212,7 @@ public static class ScratchDitEmitter
                     im = Image.fromarray(imgs[i].permute(1, 2, 0).numpy())
                     canvas.paste(im, ((i % cols) * w, (i // cols) * h))
                 canvas.save(out_path)
-                return str(out_path)
+                return str(out_path.resolve())
 
 
             class PreCachedLatentStream:
@@ -1284,11 +1294,12 @@ public static class ScratchDitEmitter
                 vae_down = int(raw_cfg.get("vae_downsample_factor", {{p.EffectiveVaeDownsample}}))
                 warmup_steps = min(500, max(10, max_steps // 20))
 
-                dtype = torch.bfloat16 if (is_tpu or device.type == "cuda") else torch.float32
+                # Keep FP32 master weights on CUDA/CPU so AdamW updates never underflow in BF16 (use autocast for BF16 matmuls)
+                param_dtype = torch.bfloat16 if is_tpu else torch.float32
                 out_dir = Path(args.output_dir)
                 out_dir.mkdir(parents=True, exist_ok=True)
 
-                model = HavenDiT(cfg).to(device=device, dtype=dtype)
+                model = HavenDiT(cfg).to(device=device, dtype=param_dtype)
                 if args.resume_from and Path(args.resume_from).exists():
                     model.load_state_dict(load_file(args.resume_from, device="cpu"), strict=True)
 
@@ -1304,23 +1315,29 @@ public static class ScratchDitEmitter
                 val_prompts: List[str] = []
 
                 if is_cleanroom and not args.synthetic:
-                    clean_items = load_cleanroom_samples(args.shards_dir, args.raw_dir)
-                    if not clean_items:
+                    all_clean_items = load_cleanroom_samples(args.shards_dir, args.raw_dir)
+                    if not all_clean_items:
                         raise RuntimeError("No training images found in --shards-dir or --raw-dir.")
-                    clean_items = clean_items[rank::max(1, world_size)] or clean_items
+
+                    # Build tokenizer deterministically over ALL captions BEFORE multi-chip sharding
+                    tok_path = out_dir / "tokenizer.json"
+                    if tok_path.exists():
+                        tokenizer = CleanRoomTokenizer.load(tok_path)
+                    else:
+                        tokenizer = CleanRoomTokenizer.train_from_captions([c for _, c in all_clean_items], int(raw_cfg.get("cleanroom_vocab_size", {{p.CleanRoomVocabSize}})))
+                        if rank == 0:
+                            tmp_tok = tok_path.with_suffix(".json.tmp")
+                            tokenizer.save(tmp_tok)
+                            tmp_tok.replace(tok_path)
+                        if is_tpu:
+                            xm.rendezvous("tokenizer_ready")
+
+                    clean_items = all_clean_items[rank::max(1, world_size)] or all_clean_items
 
                     vae_path = Path(args.vae_path) if args.vae_path else (out_dir / f"{model_name}_vae.safetensors")
                     if not vae_path.exists():
                         raise RuntimeError(f"Clean-Room VAE not found at {vae_path}. Run Phase 1 (train_vae_scratch.py) first!")
                     vae = load_cleanroom_vae(vae_path, device)
-
-                    tok_path = out_dir / "tokenizer.json"
-                    if tok_path.exists():
-                        tokenizer = CleanRoomTokenizer.load(tok_path)
-                    else:
-                        tokenizer = CleanRoomTokenizer.train_from_captions([c for _, c in clean_items], int(raw_cfg.get("cleanroom_vocab_size", {{p.CleanRoomVocabSize}})))
-                        if rank == 0:
-                            tokenizer.save(tok_path)
 
                     text_cfg = CleanRoomTextConfig(
                         vocab_size=len(tokenizer.vocab),
@@ -1336,7 +1353,7 @@ public static class ScratchDitEmitter
                     ema_text = copy.deepcopy(text_enc).eval()
                     ema_text.requires_grad_(False)
 
-                    val_prompts = [args.val_prompt] if args.val_prompt else [c for _, c in clean_items[:4]]
+                    val_prompts = [args.val_prompt] if args.val_prompt else [c for _, c in all_clean_items[:4]]
                     while len(val_prompts) < 4:
                         val_prompts.append(val_prompts[0] if val_prompts else "training sample")
 
@@ -1378,8 +1395,8 @@ public static class ScratchDitEmitter
 
                     for _ in range(grad_accum):
                         if args.synthetic:
-                            x0 = torch.randn(batch_size, cfg.latent_channels, lat_side, lat_side, device=device, dtype=dtype)
-                            txt = torch.randn(batch_size, cfg.max_text_tokens, cfg.text_dim, device=device, dtype=dtype)
+                            x0 = torch.randn(batch_size, cfg.latent_channels, lat_side, lat_side, device=device, dtype=param_dtype)
+                            txt = torch.randn(batch_size, cfg.max_text_tokens, cfg.text_dim, device=device, dtype=param_dtype)
                             msk = torch.ones(batch_size, cfg.max_text_tokens, device=device, dtype=torch.bool)
                         elif is_cleanroom and vae is not None and text_enc is not None and tokenizer is not None:
                             idxs = torch.randint(0, len(clean_items), (batch_size,), generator=rng).tolist()
@@ -1387,13 +1404,13 @@ public static class ScratchDitEmitter
                             caps = [clean_items[i][1] for i in idxs]
                             px = torch.stack(imgs, dim=0).to(device=device, dtype=torch.float32)
                             with torch.no_grad():
-                                x0 = vae.encode(px, sample=True).to(dtype=dtype)
+                                x0 = vae.encode(px, sample=True).to(dtype=param_dtype)
                             ids, msk = tokenizer.encode_batch(caps, cfg.max_text_tokens)
                             ids, msk = ids.to(device), msk.to(device)
-                            txt = text_enc(ids, msk).to(dtype=dtype)
+                            txt = text_enc(ids, msk).to(dtype=param_dtype)
                         else:
                             x0, txt, msk = next(batch_iter)
-                            x0, txt, msk = x0.to(device=device, dtype=dtype), txt.to(device=device, dtype=dtype), msk.to(device=device)
+                            x0, txt, msk = x0.to(device=device, dtype=param_dtype), txt.to(device=device, dtype=param_dtype), msk.to(device=device)
 
                         drop = torch.rand(x0.shape[0], device=device) < {{cfgDrop}}
                         if drop.any():
@@ -1406,7 +1423,7 @@ public static class ScratchDitEmitter
                         t = torch.sigmoid(u).clamp(1e-4, 1.0 - 1e-4)
                         t_view = t.view(-1, 1, 1, 1)
                         eps = torch.randn_like(x0, dtype=torch.float32)
-                        x_t = ((1.0 - t_view) * x0.float() + t_view * eps).to(dtype)
+                        x_t = ((1.0 - t_view) * x0.float() + t_view * eps).to(param_dtype)
                         v_target = eps - x0.float()
 
                         if not is_tpu and device.type == "cuda":
@@ -1435,7 +1452,7 @@ public static class ScratchDitEmitter
                         if vae is not None and ema_text is not None and tokenizer is not None:
                             with torch.no_grad():
                                 v_ids, v_msk = tokenizer.encode_batch(val_prompts[:4], cfg.max_text_tokens)
-                                v_emb = ema_text(v_ids.to(device), v_msk.to(device)).to(dtype=dtype)
+                                v_emb = ema_text(v_ids.to(device), v_msk.to(device)).to(dtype=param_dtype)
                                 lat_out = sample_rectified_flow(ema_model, (len(val_prompts[:4]), cfg.latent_channels, lat_side, lat_side), v_emb, cond_mask=v_msk.to(device), steps=20, cfg_scale=4.5, seed=42)
                                 dec = vae.decode(lat_out.float())
                                 sample_path = save_sample_grid(dec, out_dir / "samples" / f"dit_s{args.stage}_step_{step:06d}.png")
@@ -1466,7 +1483,7 @@ public static class ScratchDitEmitter
                     export_ema_safetensors(ema_model, cfg, final_dit, model_name, max_steps, args.stage)
                     if ema_text is not None and text_cfg is not None:
                         export_text_safetensors(ema_text, text_cfg, out_dir / f"{model_name}_stage{args.stage}_text_ema.safetensors", model_name)
-                    emit_event({"event": "done", "phase": "dit", "stage": args.stage, "checkpoint": str(final_dit)})
+                    emit_event({"event": "done", "phase": "dit", "stage": args.stage, "checkpoint": str(final_dit.resolve())})
 
 
             def _tpu_worker(index: int, args) -> None:
@@ -1533,8 +1550,12 @@ public static class ScratchDitEmitter
         from model_vae import CleanRoomVAE, CleanRoomVAEConfig
 
 
-        def find_latest(out_dir: Path, suffix: str) -> Path:
-            candidates = sorted(out_dir.rglob(f"*{suffix}"), key=lambda p: p.stat().st_mtime, reverse=True)
+        def find_latest(out_dir: Path, suffix: str, exclude: str = "") -> Path:
+            candidates = sorted(
+                [p for p in out_dir.rglob(f"*{suffix}") if not (exclude and p.name.endswith(exclude))],
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
             if not candidates:
                 raise FileNotFoundError(f"No trained '*{suffix}' file found inside {out_dir}")
             return candidates[0]
@@ -1545,6 +1566,7 @@ public static class ScratchDitEmitter
             parser = argparse.ArgumentParser()
             parser.add_argument("--config", default="./dit_config.json")
             parser.add_argument("--output-dir", default="./out")
+            parser.add_argument("--bundle", default="", help="Optional single packaged HavenBundle .safetensors file")
             parser.add_argument("--dit-path", default="")
             parser.add_argument("--vae-path", default="")
             parser.add_argument("--text-path", default="")
@@ -1557,17 +1579,31 @@ public static class ScratchDitEmitter
             parser.add_argument("--seed", type=int, default=42)
             args = parser.parse_args()
 
-            raw_cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
             out_dir = Path(args.output_dir)
             device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
             dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
 
-            dit_path = Path(args.dit_path) if args.dit_path else find_latest(out_dir, "_ema.safetensors")
-            with safe_open(str(dit_path), framework="pt", device="cpu") as f:
-                dit_meta = f.metadata() or {}
-            dit_cfg = HavenDiTConfig.from_dict(json.loads(dit_meta.get("haven_dit.config_json", json.dumps(raw_cfg))))
+            bundle_state = None
+            bundle_meta = {}
+            if args.bundle:
+                with safe_open(args.bundle, framework="pt", device="cpu") as f:
+                    bundle_meta = f.metadata() or {}
+                bundle_state = load_file(args.bundle, device="cpu")
+                raw_cfg = json.loads(bundle_meta.get("haven_bundle.config_json", Path(args.config).read_text(encoding="utf-8")))
+                dit_sd = {k[4:]: v for k, v in bundle_state.items() if k.startswith("dit.")}
+                dit_cfg = HavenDiTConfig.from_dict(raw_cfg)
+                print(f"[Generate] Loaded HavenBundle: {args.bundle}", flush=True)
+            else:
+                raw_cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
+                dit_path = Path(args.dit_path) if args.dit_path else find_latest(out_dir, "_ema.safetensors", exclude="_text_ema.safetensors")
+                with safe_open(str(dit_path), framework="pt", device="cpu") as f:
+                    dit_meta = f.metadata() or {}
+                dit_cfg = HavenDiTConfig.from_dict(json.loads(dit_meta.get("haven_dit.config_json", json.dumps(raw_cfg))))
+                dit_sd = load_file(str(dit_path), device="cpu")
+                print(f"[Generate] Loaded DiT checkpoint: {dit_path}", flush=True)
+
             dit = HavenDiT(dit_cfg).to(device=device, dtype=dtype).eval()
-            dit.load_state_dict(load_file(str(dit_path), device="cpu"), strict=True)
+            dit.load_state_dict(dit_sd, strict=True)
 
             stages = raw_cfg.get("stages", [])
             resolution = args.resolution or (int(stages[-1]["resolution"]) if stages else 256)
@@ -1575,13 +1611,26 @@ public static class ScratchDitEmitter
             lat_side = max(dit_cfg.patch_size, resolution // vae_down)
 
             if raw_cfg.get("text_encoder_kind") == "CleanRoomTransformer":
-                tokenizer = CleanRoomTokenizer.load(out_dir / "tokenizer.json")
-                txt_path = Path(args.text_path) if args.text_path else find_latest(out_dir, "_text_ema.safetensors")
-                with safe_open(str(txt_path), framework="pt", device="cpu") as f:
-                    txt_meta = f.metadata() or {}
-                txt_cfg = CleanRoomTextConfig.from_dict(json.loads(txt_meta.get("haven_text.config_json", "{}")))
+                if bundle_state is not None:
+                    tok_raw = json.loads(bundle_meta["haven_bundle.tokenizer_json"])
+                    tokenizer = CleanRoomTokenizer(tok_raw["vocab"])
+                    txt_sd = {k[13:]: v for k, v in bundle_state.items() if k.startswith("text_encoder.")}
+                    txt_cfg = CleanRoomTextConfig(
+                        vocab_size=len(tokenizer.vocab),
+                        hidden_dim=int(raw_cfg.get("cleanroom_text_dim", dit_cfg.text_dim)),
+                        depth=int(raw_cfg.get("cleanroom_text_depth", 4)),
+                        num_heads=int(raw_cfg.get("cleanroom_text_heads", 6)),
+                        max_tokens=dit_cfg.max_text_tokens,
+                    )
+                else:
+                    tokenizer = CleanRoomTokenizer.load(out_dir / "tokenizer.json")
+                    txt_path = Path(args.text_path) if args.text_path else find_latest(out_dir, "_text_ema.safetensors")
+                    with safe_open(str(txt_path), framework="pt", device="cpu") as f:
+                        txt_meta = f.metadata() or {}
+                    txt_cfg = CleanRoomTextConfig.from_dict(json.loads(txt_meta.get("haven_text.config_json", "{}")))
+                    txt_sd = load_file(str(txt_path), device="cpu")
                 text_enc = CleanRoomTextEncoder(txt_cfg).to(device=device, dtype=torch.float32).eval()
-                text_enc.load_state_dict(load_file(str(txt_path), device="cpu"), strict=True)
+                text_enc.load_state_dict(txt_sd, strict=True)
 
                 c_ids, c_msk = tokenizer.encode_batch([args.prompt], dit_cfg.max_text_tokens)
                 u_ids, u_msk = tokenizer.encode_batch([args.negative], dit_cfg.max_text_tokens)
@@ -1613,11 +1662,22 @@ public static class ScratchDitEmitter
             )
 
             if raw_cfg.get("vae_kind") == "CleanRoomCustom":
-                vae_path = Path(args.vae_path) if args.vae_path else find_latest(out_dir, "_vae.safetensors")
-                with safe_open(str(vae_path), framework="pt", device="cpu") as f:
-                    vae_meta = f.metadata() or {}
-                vae = CleanRoomVAE(CleanRoomVAEConfig.from_dict(json.loads(vae_meta.get("haven_vae.config_json", "{}")))).to(device).eval()
-                vae.load_state_dict(load_file(str(vae_path), device="cpu"), strict=True)
+                if bundle_state is not None:
+                    vae_sd = {k[4:]: v for k, v in bundle_state.items() if k.startswith("vae.")}
+                    vae_cfg = CleanRoomVAEConfig(
+                        latent_channels=dit_cfg.latent_channels,
+                        base_channels=int(raw_cfg.get("vae_base_channels", 64)),
+                        downsample_factor=vae_down,
+                        scaling_factor=float(bundle_meta.get("haven_vae.scaling_factor", 1.0)),
+                    )
+                else:
+                    vae_path = Path(args.vae_path) if args.vae_path else find_latest(out_dir, "_vae.safetensors")
+                    with safe_open(str(vae_path), framework="pt", device="cpu") as f:
+                        vae_meta = f.metadata() or {}
+                    vae_cfg = CleanRoomVAEConfig.from_dict(json.loads(vae_meta.get("haven_vae.config_json", "{}")))
+                    vae_sd = load_file(str(vae_path), device="cpu")
+                vae = CleanRoomVAE(vae_cfg).to(device).eval()
+                vae.load_state_dict(vae_sd, strict=True)
                 rgb = vae.decode(latent.float())[0]
             else:
                 from diffusers import AutoencoderKL
@@ -1701,7 +1761,9 @@ public static class ScratchDitEmitter
         #!/usr/bin/env bash
         set -euo pipefail
         export PJRT_DEVICE=TPU
-        python3 train_dit_scratch.py --backend tpu --stage 1 --latents-dir ./latents_256 --output-dir ./out
+        python3 train_dit_scratch.py --backend tpu --stage 1 --latents-dir ./latents_256  --output-dir ./out
+        python3 train_dit_scratch.py --backend tpu --stage 2 --latents-dir ./latents_512  --output-dir ./out --resume-from ./out/{p.ModelName}_stage1_ema.safetensors
+        python3 train_dit_scratch.py --backend tpu --stage 3 --latents-dir ./latents_1024 --output-dir ./out --resume-from ./out/{p.ModelName}_stage2_ema.safetensors
         """;
 
     private static string BuildReadmeMd(ScratchDitProfile p, DitArchitectureEstimate est) =>

@@ -18,20 +18,19 @@ public partial class MainWindow : Window
     private sealed record TensorGridRow(string Component, string Dtype, string ShapeText, string Name);
 
     private readonly bool _isLoaded;
+    private readonly string _defaultProjectsRoot;
     private readonly List<double> _lossHistory = new();
     private CancellationTokenSource? _trainCts;
 
     public MainWindow()
     {
         InitializeComponent();
-        string defaultDir = Path.Combine(
+        _defaultProjectsRoot = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-            "diffusion-forge-models",
-            "my_image_model");
+            "diffusion-forge-models");
+        string defaultDir = Path.Combine(_defaultProjectsRoot, "my_image_model");
         ProjectDirBox.Text = defaultDir;
-        ShardsDirBox.Text = Path.Combine(defaultDir, "shards");
-        PkgSafeTensorsBox.Text = Path.Combine(defaultDir, "out", "my_image_model_bundle.safetensors");
-        PkgGgufBox.Text = Path.Combine(defaultDir, "out", "my_image_model-q8_0.gguf");
+        SyncProjectPaths(defaultDir, "my_image_model");
         _isLoaded = true;
         RefreshBlueprintPreview();
     }
@@ -134,6 +133,17 @@ public partial class MainWindow : Window
     private void SetupConfig_Changed(object sender, EventArgs e)
     {
         if (!_isLoaded) return;
+        if (ReferenceEquals(sender, ProjectNameBox))
+        {
+            string safe = string.IsNullOrWhiteSpace(ProjectNameBox.Text) ? "my_image_model" : ProjectNameBox.Text.Trim();
+            string curDir = ProjectDirBox.Text.Trim();
+            if (curDir.StartsWith(_defaultProjectsRoot, StringComparison.OrdinalIgnoreCase))
+            {
+                string nextDir = Path.Combine(_defaultProjectsRoot, safe);
+                ProjectDirBox.Text = nextDir;
+                SyncProjectPaths(nextDir, safe);
+            }
+        }
         RefreshBlueprintPreview();
     }
 
@@ -479,6 +489,7 @@ public partial class MainWindow : Window
                 Stage = stage,
                 SyntheticSmokeTest = TrainSyntheticCheck.IsChecked == true,
                 MaxStepsOverride = maxSteps,
+                ShardsDirOverride = string.IsNullOrWhiteSpace(ShardsDirBox.Text) ? null : ShardsDirBox.Text.Trim(),
                 RawImagesDirOverride = string.IsNullOrWhiteSpace(RawImagesDirBox.Text) ? null : RawImagesDirBox.Text.Trim(),
                 ValidationPrompt = string.IsNullOrWhiteSpace(TrainValPromptBox.Text) ? null : TrainValPromptBox.Text.Trim()
             }, log, telemetry, _trainCts.Token);

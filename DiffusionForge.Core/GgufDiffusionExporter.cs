@@ -241,6 +241,8 @@ public static class GgufDiffusionExporter
                 || lower.Contains("t_embedder")
                 || lower.Contains("label_emb")
                 || lower.Contains("y_embedder")
+                || lower.Contains("token_emb")
+                || lower.Contains("pos_emb")
                 || lower.Contains("final_layer");
 
             if (options.KeepOneDimTensorsFloat && isPrecisionSensitive)

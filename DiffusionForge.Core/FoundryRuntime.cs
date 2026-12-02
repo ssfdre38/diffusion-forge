@@ -50,6 +50,7 @@ public sealed record TrainingRunOptions
     public int MaxStepsOverride { get; init; } = 0;
     public int ResolutionOverride { get; init; } = 0;
     public int BatchSizeOverride { get; init; } = 0;
+    public string? ShardsDirOverride { get; init; }
     public string? RawImagesDirOverride { get; init; }
     public string? ValidationPrompt { get; init; }
     public string? PythonExecutable { get; init; }
@@ -233,8 +234,36 @@ public static class FoundryRuntime
             ? Path.Combine(venvDir, "Scripts", "python.exe")
             : Path.Combine(venvDir, "bin", "python");
 
+        var pipArgs = new List<string> { "-m", "pip", "install", "-r", reqPath };
+        if (HasNvidiaGpu())
+        {
+            log?.Report("[Env] NVIDIA GPU detected via nvidia-smi — enabling PyTorch CUDA wheel index.");
+            pipArgs.Add("--extra-index-url");
+            pipArgs.Add("https://download.pytorch.org/whl/cu124");
+        }
+
         log?.Report($"[Env] Installing project requirements into {venvDir}...");
-        return await RunProcessStreamingAsync(venvPy, ["-m", "pip", "install", "-r", reqPath], full, log, null, ct).ConfigureAwait(false);
+        return await RunProcessStreamingAsync(venvPy, pipArgs, full, log, null, ct).ConfigureAwait(false);
+    }
+
+    private static bool HasNvidiaGpu()
+    {
+        try
+        {
+            var psi = new ProcessStartInfo("nvidia-smi", "--query-gpu=name --format=csv,noheader")
+            {
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+            using var proc = Process.Start(psi);
+            return proc is not null && proc.WaitForExit(3000) && proc.ExitCode == 0;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     /// <summary>Executes VAE training, latent pre-caching, DiT training, or the full from-scratch pipeline live.</summary>
@@ -252,13 +281,14 @@ public static class FoundryRuntime
                     ?? throw new InvalidOperationException("Python not found. Run 'doctor' or create a project .venv first.");
 
         string phase = options.Phase.Trim().ToLowerInvariant();
+        string shardsDir = string.IsNullOrWhiteSpace(options.ShardsDirOverride) ? "shards" : Path.GetFullPath(options.ShardsDirOverride);
         string rawDir = !string.IsNullOrWhiteSpace(options.RawImagesDirOverride)
             ? Path.GetFullPath(options.RawImagesDirOverride)
             : (string.IsNullOrWhiteSpace(profile.RawImagesDir) ? "" : Path.GetFullPath(profile.RawImagesDir));
 
         if (phase is "vae" or "all" && profile.Mode == FoundryMode.CleanRoomScratch)
         {
-            var vaeArgs = new List<string> { "train_vae_scratch.py", "--config", "dit_config.json", "--shards-dir", "shards", "--output-dir", "out" };
+            var vaeArgs = new List<string> { "train_vae_scratch.py", "--config", "dit_config.json", "--shards-dir", shardsDir, "--output-dir", "out" };
             if (!string.IsNullOrWhiteSpace(rawDir)) { vaeArgs.Add("--raw-dir"); vaeArgs.Add(rawDir); }
             if (options.ResolutionOverride > 0) { vaeArgs.Add("--resolution"); vaeArgs.Add(options.ResolutionOverride.ToString(CultureInfo.InvariantCulture)); }
             if (options.MaxStepsOverride > 0) { vaeArgs.Add("--max-steps"); vaeArgs.Add(options.MaxStepsOverride.ToString(CultureInfo.InvariantCulture)); }
@@ -276,7 +306,7 @@ public static class FoundryRuntime
                 ? options.ResolutionOverride
                 : (profile.Stages.Count > 0 ? profile.Stages[Math.Clamp(options.Stage - 1, 0, profile.Stages.Count - 1)].Resolution : 256);
             string latOut = $"latents_{res}";
-            var preArgs = new List<string> { "precache_latents.py", "--shards-dir", "shards", "--out-dir", latOut, "--resolution", res.ToString(CultureInfo.InvariantCulture) };
+            var preArgs = new List<string> { "precache_latents.py", "--shards-dir", shardsDir, "--out-dir", latOut, "--resolution", res.ToString(CultureInfo.InvariantCulture) };
             if (!string.IsNullOrWhiteSpace(rawDir)) { preArgs.Add("--raw-dir"); preArgs.Add(rawDir); }
 
             log?.Report($"[Train] Pre-caching Hybrid latents at {res}px...");
@@ -291,7 +321,7 @@ public static class FoundryRuntime
             {
                 "train_dit_scratch.py",
                 "--config", "dit_config.json",
-                "--shards-dir", "shards",
+                "--shards-dir", shardsDir,
                 "--output-dir", "out",
                 "--backend", profile.Backend == ComputeTarget.CloudTpuXla ? "tpu" : "cuda",
                 "--stage", stage.ToString(CultureInfo.InvariantCulture)
@@ -359,8 +389,8 @@ public static class FoundryRuntime
         return outImg;
     }
 
-    /// <summary>Parses a structured @@FORGE_JSON telemetry line emitted by training scripts.</summary>
-    public static TrainingTelemetryEvent? TryParseTelemetryLine(string? line)
+    /// <summary>Parses a structured @@FORGE_JSON telemetry line emitted by training scripts, resolving relative artifact paths against baseDir.</summary>
+    public static TrainingTelemetryEvent? TryParseTelemetryLine(string? line, string? baseDir = null)
     {
         if (string.IsNullOrWhiteSpace(line) || !line.StartsWith(ForgeJsonPrefix, StringComparison.Ordinal))
             return null;
@@ -369,6 +399,16 @@ public static class FoundryRuntime
         {
             using var doc = JsonDocument.Parse(line.AsSpan(ForgeJsonPrefix.Length).ToString());
             var r = doc.RootElement;
+            string sampleImg = r.TryGetProperty("sample_image", out var si) ? si.GetString() ?? "" : "";
+            string ckpt = r.TryGetProperty("checkpoint", out var ck) ? ck.GetString() ?? "" : "";
+            if (!string.IsNullOrWhiteSpace(baseDir))
+            {
+                if (!string.IsNullOrWhiteSpace(sampleImg) && !Path.IsPathRooted(sampleImg))
+                    sampleImg = Path.GetFullPath(Path.Combine(baseDir, sampleImg));
+                if (!string.IsNullOrWhiteSpace(ckpt) && !Path.IsPathRooted(ckpt))
+                    ckpt = Path.GetFullPath(Path.Combine(baseDir, ckpt));
+            }
+
             return new TrainingTelemetryEvent
             {
                 EventType = r.TryGetProperty("event", out var ev) ? ev.GetString() ?? "step" : "step",
@@ -379,8 +419,8 @@ public static class FoundryRuntime
                 Loss = r.TryGetProperty("loss", out var ls) && ls.TryGetDouble(out double lsv) ? lsv : 0.0,
                 LearningRate = r.TryGetProperty("lr", out var lr) && lr.TryGetDouble(out double lrv) ? lrv : 0.0,
                 StepsPerSec = r.TryGetProperty("steps_per_sec", out var sps) && sps.TryGetDouble(out double spsv) ? spsv : 0.0,
-                SampleImagePath = r.TryGetProperty("sample_image", out var si) ? si.GetString() ?? "" : "",
-                CheckpointPath = r.TryGetProperty("checkpoint", out var ck) ? ck.GetString() ?? "" : "",
+                SampleImagePath = sampleImg,
+                CheckpointPath = ckpt,
                 Parameters = r.TryGetProperty("params", out var pr) && pr.TryGetInt64(out long prv) ? prv : 0
             };
         }
@@ -422,7 +462,7 @@ public static class FoundryRuntime
         {
             while (await reader.ReadLineAsync().ConfigureAwait(false) is string line)
             {
-                var ev = TryParseTelemetryLine(line);
+                var ev = TryParseTelemetryLine(line, workingDir);
                 if (ev is not null)
                 {
                     telemetry?.Report(ev);

@@ -476,7 +476,7 @@
                                 <WrapPanel Margin="0,0,0,8">
                                     <TextBlock Text="Phase:" VerticalAlignment="Center" Foreground="#94A3B8" Margin="0,0,6,0"/>
                                     <ComboBox x:Name="TrainPhaseBox" Width="250" SelectedIndex="0" Margin="0,0,12,0">
-                                        <ComboBoxItem Content="Full Clean-Room Pipeline (VAE -> DiT S1)"/>
+                                        <ComboBoxItem Content="Full Pipeline (VAE/PreCache -> DiT S1)"/>
                                         <ComboBoxItem Content="Phase 1 Only: Train Clean-Room KL-VAE"/>
                                         <ComboBoxItem Content="Phase 2 Only: Train DiT Stage 1"/>
                                         <ComboBoxItem Content="Phase 2 Only: Train DiT Stage 2 (Hi-Res)"/>

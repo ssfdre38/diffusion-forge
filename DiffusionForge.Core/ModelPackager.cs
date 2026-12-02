@@ -109,6 +109,21 @@ public static class ModelPackager
             if (rep.Format != ContainerFormat.SafeTensors)
                 throw new NotSupportedException($"Expected SafeTensors component file: {filePath}");
 
+            // Preserve calibrated Clean-Room VAE scaling_factor & config metadata inside the portable bundle
+            if (prefix == "vae." && rep.Metadata.TryGetValue("haven_vae.config_json", out string? vaeCfgJson))
+            {
+                meta["haven_vae.config_json"] = vaeCfgJson;
+                try
+                {
+                    using var vdoc = JsonDocument.Parse(vaeCfgJson);
+                    if (vdoc.RootElement.TryGetProperty("scaling_factor", out var sf))
+                    {
+                        meta["haven_vae.scaling_factor"] = sf.GetRawText();
+                    }
+                }
+                catch { }
+            }
+
             foreach (var t in rep.Tensors)
             {
                 ct.ThrowIfCancellationRequested();

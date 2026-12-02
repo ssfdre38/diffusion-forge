@@ -276,7 +276,10 @@ public static class TestRunner
         Assert(cleanBundle.Files["model_vae.py"].Contains("class CleanRoomVAE"), "Missing CleanRoomVAE");
         Assert(cleanBundle.Files["model_text.py"].Contains("class CleanRoomTokenizer") && cleanBundle.Files["model_text.py"].Contains("class CleanRoomTextEncoder"), "Missing CleanRoom text stack");
         Assert(cleanBundle.Files["train_dit_scratch.py"].Contains("@@FORGE_JSON") && cleanBundle.Files["train_dit_scratch.py"].Contains("save_sample_grid"), "Missing live telemetry or RGB sample previews");
-        Assert(cleanBundle.Files["generate.py"].Contains("sample_rectified_flow"), "generate.py missing sampler");
+        Assert(cleanBundle.Files["train_dit_scratch.py"].Contains("param_dtype = torch.bfloat16 if is_tpu else torch.float32"), "CUDA master weights must stay FP32 for AdamW under autocast");
+        Assert(cleanBundle.Files["train_dit_scratch.py"].Contains("all_clean_items"), "Tokenizer must be trained across all captions before multi-chip sharding");
+        Assert(cleanBundle.Files["generate.py"].Contains("sample_rectified_flow") && cleanBundle.Files["generate.py"].Contains("exclude=\"_text_ema.safetensors\"") && cleanBundle.Files["generate.py"].Contains("--bundle"),
+            "generate.py must exclude _text_ema checkpoints and support --bundle");
 
         var tpuBundle = ScratchDitEmitter.Emit(
             DitBlueprint.CreatePreset(DitPreset.Base, FoundryMode.HybridOpenLatent, ComputeTarget.CloudTpuXla, "my_tpu"),
@@ -288,9 +291,11 @@ public static class TestRunner
     private static void TestTelemetryParser()
     {
         string line = """@@FORGE_JSON {"event":"step","phase":"dit","stage":1,"step":250,"total_steps":5000,"loss":0.23456,"lr":0.0003,"steps_per_sec":4.5,"sample_image":"out/samples/s1.png"}""";
-        var ev = FoundryRuntime.TryParseTelemetryLine(line);
-        Assert(ev is not null && ev.Phase == "dit" && ev.Step == 250 && ev.TotalSteps == 5000 && Math.Abs(ev.Loss - 0.23456) < 1e-6 && ev.SampleImagePath == "out/samples/s1.png",
+        var ev = FoundryRuntime.TryParseTelemetryLine(line, Path.GetTempPath());
+        Assert(ev is not null && ev.Phase == "dit" && ev.Step == 250 && ev.TotalSteps == 5000 && Math.Abs(ev.Loss - 0.23456) < 1e-6,
             "Failed to parse @@FORGE_JSON telemetry event");
+        Assert(Path.IsPathRooted(ev!.SampleImagePath) && ev.SampleImagePath.EndsWith("s1.png"),
+            $"Expected relative sample_image resolved to absolute path, got '{ev.SampleImagePath}'");
         Assert(FoundryRuntime.TryParseTelemetryLine("regular log output") is null, "Non-telemetry line must return null");
     }
 
@@ -349,6 +354,7 @@ public static class TestRunner
         Assert(ggufRep.Format == ContainerFormat.Gguf && ggufRep.DetectedArchitecture == DiffusionArch.HavenBundle, "GGUF HavenBundle round-trip failed");
         Assert(ggufRep.Tensors.Single(t => t.Name == "dit.blocks.0.self_attn.q_proj.weight").Dtype == "Q8_0", "DiT attention weight should quantize to Q8_0");
         Assert(ggufRep.Tensors.Single(t => t.Name == "vae.encoder.0.weight").Dtype == "F16", "VAE weight must stay float in GGUF");
+        Assert(ggufRep.Tensors.Single(t => t.Name == "text_encoder.token_emb.weight").Dtype == "F16", "Text token_emb must stay F16 in GGUF");
     }
 
     private static void WriteSyntheticSafeTensors(string path, Dictionary<string, (string Dtype, long[] Shape, float[] Values)> tensors)
