@@ -702,6 +702,23 @@
                     </StackPanel>
 
                     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" WindowChrome.IsHitTestVisibleInChrome="True">
+                        <Button x:Name="ApiBadgeBtn" Click="ToggleApiServer_Click" Cursor="Hand" Focusable="False" Background="Transparent" BorderThickness="0" Margin="0,0,8,0" ToolTip="Click to start or stop the built-in OpenAI-compatible Native C# HTTP API server">
+                            <Button.Template>
+                                <ControlTemplate TargetType="Button">
+                                    <Border x:Name="ApiPill" Background="#161D2B" BorderBrush="#2E374A" BorderThickness="1" CornerRadius="11" Padding="10,4" VerticalAlignment="Center">
+                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                            <Ellipse x:Name="ApiDot" Width="7" Height="7" Fill="#64748B" Margin="0,0,7,0"/>
+                                            <TextBlock x:Name="ApiPillTxt" Text="API: Off" FontSize="11" Foreground="#CBD5E1"/>
+                                        </StackPanel>
+                                    </Border>
+                                    <ControlTemplate.Triggers>
+                                        <Trigger Property="IsMouseOver" Value="True">
+                                            <Setter TargetName="ApiPill" Property="BorderBrush" Value="#06B6D4"/>
+                                        </Trigger>
+                                    </ControlTemplate.Triggers>
+                                </ControlTemplate>
+                            </Button.Template>
+                        </Button>
                         <Button x:Name="EnvBadgeBtn" Click="RunDoctor_Click" Cursor="Hand" Focusable="False" Background="Transparent" BorderThickness="0" Margin="0,0,10,0" ToolTip="Click to re-check Python, PyTorch, and CUDA GPU readiness">
                             <Button.Template>
                                 <ControlTemplate TargetType="Button">
@@ -1223,7 +1240,7 @@
                                     </StackPanel>
                                 </UniformGrid>
 
-                                <WrapPanel>
+                                <WrapPanel Margin="0,0,0,8">
                                     <TextBlock Text="Steps:" VerticalAlignment="Center" Foreground="#94A3B8" Margin="0,0,6,0"/>
                                     <TextBox x:Name="GenStepsBox" Width="56" Text="28" Margin="0,0,10,0"/>
                                     <TextBlock Text="CFG:" VerticalAlignment="Center" Foreground="#94A3B8" Margin="0,0,6,0"/>
@@ -1236,6 +1253,20 @@
                                     <Button x:Name="RunGenerateBtn" Content="Generate Image" Style="{StaticResource PrimaryBtn}" Margin="0,0,8,0" Click="RunGenerate_Click"/>
                                     <Button Content="Open Gallery Folder" Style="{StaticResource SecondaryBtn}" Click="OpenGalleryFolder_Click"/>
                                 </WrapPanel>
+
+                                <!-- Built-In OpenAI-Compatible Native HTTP API Control Bar -->
+                                <Border Background="#0F131C" BorderBrush="#262C3A" BorderThickness="1" CornerRadius="6" Padding="10,7">
+                                    <WrapPanel VerticalAlignment="Center">
+                                        <TextBlock Text="LOCAL HTTP API" FontSize="10" FontWeight="Bold" Foreground="#06B6D4" VerticalAlignment="Center" Margin="0,0,10,0"/>
+                                        <TextBlock Text="Port:" VerticalAlignment="Center" Foreground="#94A3B8" FontSize="11" Margin="0,0,5,0"/>
+                                        <TextBox x:Name="ApiPortBox" Width="64" Text="18810" Padding="6,4" FontSize="11.5" Margin="0,0,10,0"/>
+                                        <TextBlock Text="API Key:" VerticalAlignment="Center" Foreground="#94A3B8" FontSize="11" Margin="0,0,5,0"/>
+                                        <TextBox x:Name="ApiKeyBox" Width="160" Tag="Optional Bearer key" Padding="6,4" FontSize="11.5" Margin="0,0,10,0"/>
+                                        <Button x:Name="ApiToggleBtn" Content="Start API Server" Style="{StaticResource CyanBtn}" Padding="11,5" FontSize="11.5" Margin="0,0,8,0" Click="ToggleApiServer_Click"/>
+                                        <Button Content="Copy Endpoint URL" Style="{StaticResource SecondaryBtn}" Padding="10,5" FontSize="11.5" Margin="0,0,10,0" Click="CopyApiUrl_Click"/>
+                                        <TextBlock x:Name="ApiStatusInlineLbl" Text="Stopped — POST /v1/images/generations &amp; /v1/forge/*" FontSize="11" Foreground="#64748B" VerticalAlignment="Center"/>
+                                    </WrapPanel>
+                                </Border>
                             </StackPanel>
                         </Border>
 

@@ -33,6 +33,7 @@ public partial class MainWindow : Window
     private List<TensorGridRow> _allTensors = new();
     private CancellationTokenSource? _trainCts;
     private CancellationTokenSource? _thumbCts;
+    private DiffusionForgeApiServer? _apiServer;
 
     public MainWindow()
     {
@@ -143,11 +144,29 @@ public partial class MainWindow : Window
 
     private void Minimize_Click(object sender, RoutedEventArgs e) => WindowState = WindowState.Minimized;
     private void Maximize_Click(object sender, RoutedEventArgs e) => ToggleMaximize();
-    private void Close_Click(object sender, RoutedEventArgs e)
+    private async void Close_Click(object sender, RoutedEventArgs e)
     {
         _trainCts?.Cancel();
         _thumbCts?.Cancel();
+        if (_apiServer is not null)
+        {
+            try { await _apiServer.DisposeAsync(); } catch { }
+            _apiServer = null;
+        }
         Close();
+    }
+
+    protected override void OnClosed(EventArgs e)
+    {
+        _trainCts?.Cancel();
+        _thumbCts?.Cancel();
+        var srv = _apiServer;
+        _apiServer = null;
+        if (srv is not null)
+        {
+            try { srv.DisposeAsync().AsTask().Wait(1500); } catch { }
+        }
+        base.OnClosed(e);
     }
 
     private void ToggleMaximize() =>
@@ -954,6 +973,89 @@ public partial class MainWindow : Window
         {
             RunGenerateBtn.IsEnabled = true;
         }
+    }
+
+    private async void ToggleApiServer_Click(object sender, RoutedEventArgs e)
+    {
+        if (_apiServer is not null)
+        {
+            try
+            {
+                await _apiServer.DisposeAsync();
+            }
+            catch { }
+            _apiServer = null;
+            UpdateApiUi(running: false, url: "");
+            GenLogBox.AppendText("[API] Stopped local HTTP API server.\n");
+            SetStatus("Local HTTP API server stopped.", "#94A3B8");
+            return;
+        }
+
+        try
+        {
+            string projDir = ProjectDirBox.Text.Trim();
+            if (string.IsNullOrWhiteSpace(projDir)) projDir = _defaultProjectsRoot;
+            Directory.CreateDirectory(projDir);
+
+            int port = int.TryParse(ApiPortBox.Text, CultureInfo.InvariantCulture, out int p) && p is > 0 and <= 65535 ? p : 18810;
+            string? apiKey = string.IsNullOrWhiteSpace(ApiKeyBox.Text) ? null : ApiKeyBox.Text.Trim();
+            string? selectedCkpt = GenCheckpointBox.SelectedIndex > 0 && GenCheckpointBox.SelectedItem is string sel
+                ? (Path.IsPathRooted(sel) ? sel : Path.Combine(projDir, "out", sel))
+                : null;
+
+            var log = new Progress<string>(line =>
+            {
+                Dispatcher.InvokeAsync(() =>
+                {
+                    GenLogBox.AppendText(line + Environment.NewLine);
+                    GenLogBox.ScrollToEnd();
+                });
+            });
+
+            var server = new DiffusionForgeApiServer(new DiffusionForgeApiOptions
+            {
+                TargetPath = projDir,
+                Host = "127.0.0.1",
+                Port = port,
+                ApiKey = apiKey,
+                DefaultModelPath = selectedCkpt,
+                EnableForgeEndpoints = true,
+                EnableCors = true
+            }, log);
+            server.Start();
+            _apiServer = server;
+
+            UpdateApiUi(running: true, url: server.BaseUrl);
+            SetStatus($"Native HTTP API Server live at {server.BaseUrl}/v1/images/generations", "#10B981");
+        }
+        catch (Exception ex)
+        {
+            GenLogBox.AppendText($"[API Error] {ex.Message}\n");
+            SetStatus($"Failed to start API server: {ex.Message}", "#EF4444");
+        }
+    }
+
+    private void CopyApiUrl_Click(object sender, RoutedEventArgs e)
+    {
+        string url = _apiServer?.BaseUrl ?? $"http://127.0.0.1:{(int.TryParse(ApiPortBox.Text, out int p) ? p : 18810)}";
+        Clipboard.SetText($"{url}/v1/images/generations");
+        SetStatus($"Copied API endpoint to clipboard: {url}/v1/images/generations", "#06B6D4");
+    }
+
+    private void UpdateApiUi(bool running, string url)
+    {
+        ApiToggleBtn.Content = running ? "Stop API Server" : "Start API Server";
+        ApiPortBox.IsEnabled = !running;
+        ApiKeyBox.IsEnabled = !running;
+        ApiStatusInlineLbl.Text = running
+            ? $"Live: {url}/v1/images/generations"
+            : "Stopped — POST /v1/images/generations & /v1/forge/*";
+        ApiStatusInlineLbl.Foreground = new SolidColorBrush(running ? Color.FromRgb(52, 211, 153) : Color.FromRgb(100, 116, 139));
+
+        if (ApiBadgeBtn.Template.FindName("ApiPillTxt", ApiBadgeBtn) is TextBlock tb)
+            tb.Text = running ? $"API: {url.Replace("http://127.0.0.1", "")}" : "API: Off";
+        if (ApiBadgeBtn.Template.FindName("ApiDot", ApiBadgeBtn) is Ellipse dot)
+            dot.Fill = new SolidColorBrush(running ? Color.FromRgb(16, 185, 129) : Color.FromRgb(100, 116, 139));
     }
 
     // ==================== TAB 5: PACKAGE & EXPORT ====================

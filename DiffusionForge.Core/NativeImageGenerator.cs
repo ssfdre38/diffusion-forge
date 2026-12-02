@@ -17,6 +17,63 @@ public sealed record NativeGenerateResult
     public string LoadedSource { get; init; } = "";
 }
 
+/// <summary>In-memory PNG generation result used by DiffusionForgeApiServer for zero-disk-I/O HTTP serving.</summary>
+public sealed record NativeGenerateBytesResult
+{
+    public required byte[] PngBytes { get; init; }
+    public int Width { get; init; }
+    public int Height { get; init; }
+    public long ElapsedMs { get; init; }
+    public int Seed { get; init; }
+    public string LoadedSource { get; init; } = "";
+}
+
+/// <summary>
+/// Hot-loaded Clean-Room model resident in RAM (HavenDiT + CleanRoomTextEncoder + CleanRoomVAE + Tokenizer)
+/// for fast repeated API inference with zero Python and zero repeated disk loads.
+/// </summary>
+public sealed class LoadedCleanRoomModel
+{
+    internal LoadedCleanRoomModel(
+        string modelId,
+        string sourcePath,
+        DateTime sourceLastWriteUtc,
+        int defaultResolution,
+        object ditStore,
+        object textStore,
+        object vaeStore,
+        CleanRoomTokenizer tokenizer,
+        object ditParams,
+        object textParams,
+        object vaeParams)
+    {
+        ModelId = modelId;
+        SourcePath = sourcePath;
+        SourceLastWriteUtc = sourceLastWriteUtc;
+        DefaultResolution = defaultResolution;
+        DitStore = ditStore;
+        TextStore = textStore;
+        VaeStore = vaeStore;
+        Tokenizer = tokenizer;
+        DitParamsObj = ditParams;
+        TextParamsObj = textParams;
+        VaeParamsObj = vaeParams;
+    }
+
+    public string ModelId { get; }
+    public string SourcePath { get; }
+    public DateTime SourceLastWriteUtc { get; }
+    public int DefaultResolution { get; }
+    public CleanRoomTokenizer Tokenizer { get; }
+
+    internal object DitStore { get; }
+    internal object TextStore { get; }
+    internal object VaeStore { get; }
+    internal object DitParamsObj { get; }
+    internal object TextParamsObj { get; }
+    internal object VaeParamsObj { get; }
+}
+
 /// <summary>
 /// 100% Native zero-NuGet .NET 10 SIMD inference engine for Diffusion Forge Clean-Room models:
 /// executes CleanRoomTokenizer -> CleanRoomTextEncoder -> HavenDiT (2D Axial RoPE + QK-RMSNorm + SwiGLU
@@ -78,25 +135,16 @@ public static class NativeImageGenerator
     private sealed record VaeParams(
         int LatentChannels, int BaseChannels, int DownsampleFactor, float ScalingFactor);
 
-    /// <summary>Generates a PNG image natively in .NET 10 C# from a trained project or single-file HavenBundle .safetensors.</summary>
-    public static Task<NativeGenerateResult> GenerateAsync(
-        GenerateImageOptions options,
-        IProgress<string>? log = null,
-        CancellationToken ct = default) =>
-        Task.Run(() => Generate(options, log, ct), ct);
-
-    public static NativeGenerateResult Generate(
-        GenerateImageOptions options,
-        IProgress<string>? log = null,
-        CancellationToken ct = default)
+    /// <summary>Loads a Clean-Room project or portable single-file HavenBundle .safetensors hot into RAM.</summary>
+    public static LoadedCleanRoomModel LoadModel(
+        string projectDirectoryOrBundle,
+        string? ditCheckpointPath = null,
+        IProgress<string>? log = null)
     {
-        ArgumentNullException.ThrowIfNull(options);
-        var sw = Stopwatch.StartNew();
-
-        string rawInput = Path.GetFullPath(options.ProjectDirectory);
-        string? selectedPath = string.IsNullOrWhiteSpace(options.DitCheckpointPath)
+        string rawInput = Path.GetFullPath(projectDirectoryOrBundle);
+        string? selectedPath = string.IsNullOrWhiteSpace(ditCheckpointPath)
             ? null
-            : Path.GetFullPath(options.DitCheckpointPath);
+            : Path.GetFullPath(ditCheckpointPath);
 
         string projDir;
         if (File.Exists(rawInput) && rawInput.EndsWith(".safetensors", StringComparison.OrdinalIgnoreCase))
@@ -172,32 +220,57 @@ public static class NativeImageGenerator
         TextParams textCfg = ParseTextParams(textStore.Metadata, root, vocabFromWeights, ditCfg);
         VaeParams vaeCfg = ParseVaeParams(vaeStore.Metadata, ditStore.Metadata, root, ditCfg);
 
-        int resolution = options.Resolution;
-        if (resolution <= 0)
+        int defaultRes = 128;
+        if (root.TryGetProperty("stages", out var stagesEl) && stagesEl.ValueKind == JsonValueKind.Array && stagesEl.GetArrayLength() > 0)
         {
-            if (root.TryGetProperty("stages", out var stagesEl) && stagesEl.ValueKind == JsonValueKind.Array && stagesEl.GetArrayLength() > 0)
-            {
-                resolution = stagesEl[stagesEl.GetArrayLength() - 1].GetProperty("resolution").GetInt32();
-            }
-            else
-            {
-                resolution = 128;
-            }
+            defaultRes = stagesEl[stagesEl.GetArrayLength() - 1].GetProperty("resolution").GetInt32();
         }
 
-        int latSide = Math.Max(ditCfg.PatchSize, resolution / Math.Max(1, vaeCfg.DownsampleFactor));
+        string modelId = Path.GetFileNameWithoutExtension(loadedSource);
+        DateTime mtime = File.Exists(loadedSource) ? File.GetLastWriteTimeUtc(loadedSource) : DateTime.UtcNow;
+
+        return new LoadedCleanRoomModel(
+            modelId, loadedSource, mtime, defaultRes,
+            ditStore, textStore, vaeStore, tokenizer,
+            ditCfg, textCfg, vaeCfg);
+    }
+
+    /// <summary>Generates raw PNG bytes in RAM from an already-loaded Clean-Room model (Zero Python, Zero Disk I/O).</summary>
+    public static NativeGenerateBytesResult GeneratePngBytes(
+        LoadedCleanRoomModel loaded,
+        string prompt,
+        string negativePrompt = "",
+        int steps = 28,
+        double cfgScale = 5.0,
+        int resolution = 0,
+        int seed = 42,
+        IProgress<string>? log = null,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(loaded);
+        var sw = Stopwatch.StartNew();
+
+        var ditStore = (TensorStore)loaded.DitStore;
+        var textStore = (TensorStore)loaded.TextStore;
+        var vaeStore = (TensorStore)loaded.VaeStore;
+        var ditCfg = (DitParams)loaded.DitParamsObj;
+        var textCfg = (TextParams)loaded.TextParamsObj;
+        var vaeCfg = (VaeParams)loaded.VaeParamsObj;
+
+        int res = resolution > 0 ? resolution : loaded.DefaultResolution;
+        int latSide = Math.Max(ditCfg.PatchSize, res / Math.Max(1, vaeCfg.DownsampleFactor));
         if (latSide % ditCfg.PatchSize != 0) latSide = ((latSide + ditCfg.PatchSize - 1) / ditCfg.PatchSize) * ditCfg.PatchSize;
         int outRes = latSide * vaeCfg.DownsampleFactor;
 
         log?.Report($"[Native C#] Encoding prompt ({ditCfg.MaxTextTokens} toks, {textCfg.Depth}L Text Transformer)...");
-        var (cIds, cMask) = tokenizer.Encode(options.Prompt, ditCfg.MaxTextTokens);
+        var (cIds, cMask) = loaded.Tokenizer.Encode(prompt, ditCfg.MaxTextTokens);
         float[] condEmb = RunTextEncoder(textStore, textCfg, cIds, cMask);
 
         float[] uncondEmb;
         bool[] uncondMask;
-        if (!string.IsNullOrWhiteSpace(options.NegativePrompt))
+        if (!string.IsNullOrWhiteSpace(negativePrompt))
         {
-            var (uIds, uMask) = tokenizer.Encode(options.NegativePrompt, ditCfg.MaxTextTokens);
+            var (uIds, uMask) = loaded.Tokenizer.Encode(negativePrompt, ditCfg.MaxTextTokens);
             uncondEmb = RunTextEncoder(textStore, textCfg, uIds, uMask);
             uncondMask = uMask;
         }
@@ -207,26 +280,26 @@ public static class NativeImageGenerator
             uncondMask = new bool[cMask.Length];
         }
 
-        int steps = Math.Clamp(options.Steps, 1, 200);
-        float cfgScale = (float)options.CfgScale;
+        int clampedSteps = Math.Clamp(steps, 1, 200);
+        float cfgF = (float)cfgScale;
         int latLen = ditCfg.LatentChannels * latSide * latSide;
-        float[] x = SampleGaussianNoise(latLen, options.Seed);
+        float[] x = SampleGaussianNoise(latLen, seed);
 
-        log?.Report($"[Native C#] Running HavenDiT Rectified Flow Euler ({steps} steps, CFG={cfgScale:0.0}, {latSide}x{latSide} latent -> {outRes}x{outRes} RGB)...");
-        for (int s = 0; s < steps; s++)
+        log?.Report($"[Native C#] Running HavenDiT Rectified Flow Euler ({clampedSteps} steps, CFG={cfgF:0.0}, {latSide}x{latSide} latent -> {outRes}x{outRes} RGB)...");
+        for (int s = 0; s < clampedSteps; s++)
         {
             ct.ThrowIfCancellationRequested();
-            float tCur = 1.0f - (float)s / steps;
-            float tNext = 1.0f - (float)(s + 1) / steps;
+            float tCur = 1.0f - (float)s / clampedSteps;
+            float tNext = 1.0f - (float)(s + 1) / clampedSteps;
             float dt = tCur - tNext;
 
             float[] vCond = RunDitForward(ditStore, ditCfg, x, latSide, latSide, tCur, condEmb, cMask);
-            if (cfgScale > 1.0f)
+            if (cfgF > 1.0f)
             {
                 float[] vUncond = RunDitForward(ditStore, ditCfg, x, latSide, latSide, tCur, uncondEmb, uncondMask);
                 for (int i = 0; i < latLen; i++)
                 {
-                    float v = vUncond[i] + cfgScale * (vCond[i] - vUncond[i]);
+                    float v = vUncond[i] + cfgF * (vCond[i] - vUncond[i]);
                     x[i] -= dt * v;
                 }
             }
@@ -238,9 +311,9 @@ public static class NativeImageGenerator
                 }
             }
 
-            if ((s + 1) % Math.Max(1, steps / 4) == 0 || s + 1 == steps)
+            if ((s + 1) % Math.Max(1, clampedSteps / 4) == 0 || s + 1 == clampedSteps)
             {
-                log?.Report($"[Native C#] Sampling step {s + 1}/{steps} (t={tCur:0.00})...");
+                log?.Report($"[Native C#] Sampling step {s + 1}/{clampedSteps} (t={tCur:0.00})...");
             }
         }
 
@@ -257,21 +330,74 @@ public static class NativeImageGenerator
             rgbHwc[i * 3 + 2] = FloatToByte(rgbChw[2 * hw + i]);
         }
 
+        byte[] pngBytes = NativePngWriter.EncodeRgbPngBytes(outRes, outRes, rgbHwc);
+        sw.Stop();
+
+        return new NativeGenerateBytesResult
+        {
+            PngBytes = pngBytes,
+            Width = outRes,
+            Height = outRes,
+            ElapsedMs = sw.ElapsedMilliseconds,
+            Seed = seed,
+            LoadedSource = loaded.SourcePath
+        };
+    }
+
+    /// <summary>Generates a PNG image natively in .NET 10 C# from a trained project or single-file HavenBundle .safetensors.</summary>
+    public static Task<NativeGenerateResult> GenerateAsync(
+        GenerateImageOptions options,
+        IProgress<string>? log = null,
+        CancellationToken ct = default) =>
+        Task.Run(() => Generate(options, log, ct), ct);
+
+    public static NativeGenerateResult Generate(
+        GenerateImageOptions options,
+        IProgress<string>? log = null,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        var loaded = LoadModel(options.ProjectDirectory, options.DitCheckpointPath, log);
+        var bytesRes = GeneratePngBytes(
+            loaded,
+            options.Prompt,
+            options.NegativePrompt,
+            options.Steps,
+            options.CfgScale,
+            options.Resolution,
+            options.Seed,
+            log,
+            ct);
+
+        string rawInput = Path.GetFullPath(options.ProjectDirectory);
+        string baseDir = File.Exists(rawInput) ? (Path.GetDirectoryName(rawInput) ?? Environment.CurrentDirectory) : rawInput;
+        string outDir = Directory.Exists(Path.Combine(baseDir, "out")) ? Path.Combine(baseDir, "out") : baseDir;
         string outPng = string.IsNullOrWhiteSpace(options.OutputImagePath)
             ? Path.Combine(outDir, "generated", $"gen_{DateTime.Now:yyyyMMdd_HHmmss}_s{options.Seed}.png")
             : Path.GetFullPath(options.OutputImagePath);
 
-        NativePngWriter.WriteRgbPng(outPng, outRes, outRes, rgbHwc);
-        sw.Stop();
-        log?.Report($"[Native C#] Saved {outPng} ({outRes}x{outRes}) in {sw.ElapsedMilliseconds} ms (Zero Python!)");
+        string? parent = Path.GetDirectoryName(outPng);
+        if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
+        string tmp = $"{outPng}.tmp.{Guid.NewGuid():N}";
+        try
+        {
+            File.WriteAllBytes(tmp, bytesRes.PngBytes);
+            File.Move(tmp, outPng, overwrite: true);
+        }
+        catch
+        {
+            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            throw;
+        }
 
+        log?.Report($"[Native C#] Saved {outPng} ({bytesRes.Width}x{bytesRes.Height}) in {bytesRes.ElapsedMs} ms (Zero Python!)");
         return new NativeGenerateResult
         {
             OutputImagePath = outPng,
-            Width = outRes,
-            Height = outRes,
-            ElapsedMs = sw.ElapsedMilliseconds,
-            LoadedSource = loadedSource
+            Width = bytesRes.Width,
+            Height = bytesRes.Height,
+            ElapsedMs = bytesRes.ElapsedMs,
+            LoadedSource = loaded.SourcePath
         };
     }
 

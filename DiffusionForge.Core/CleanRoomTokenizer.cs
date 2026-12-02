@@ -193,16 +193,12 @@ public static class NativePngWriter
 {
     private static readonly uint[] CrcTable = BuildCrcTable();
 
-    public static void WriteRgbPng(string outputPath, int width, int height, ReadOnlySpan<byte> rgbBytes)
+    public static byte[] EncodeRgbPngBytes(int width, int height, ReadOnlySpan<byte> rgbBytes)
     {
         if (width <= 0 || height <= 0) throw new ArgumentOutOfRangeException(nameof(width));
         int expected = checked(width * height * 3);
         if (rgbBytes.Length != expected)
             throw new ArgumentException($"Expected {expected} RGB bytes for {width}x{height}, got {rgbBytes.Length}.");
-
-        string full = Path.GetFullPath(outputPath);
-        string? dir = Path.GetDirectoryName(full);
-        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
 
         // Prepare PNG scanlines (filter byte 0 = None per row)
         int stride = width * 3;
@@ -233,16 +229,25 @@ public static class NativePngWriter
         ihdr[11] = 0;
         ihdr[12] = 0;
 
+        using var outMs = new MemoryStream(idatPayload.Length + 128);
+        outMs.Write([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
+        WriteChunk(outMs, "IHDR", ihdr);
+        WriteChunk(outMs, "IDAT", idatPayload);
+        WriteChunk(outMs, "IEND", ReadOnlySpan<byte>.Empty);
+        return outMs.ToArray();
+    }
+
+    public static void WriteRgbPng(string outputPath, int width, int height, ReadOnlySpan<byte> rgbBytes)
+    {
+        byte[] pngBytes = EncodeRgbPngBytes(width, height, rgbBytes);
+        string full = Path.GetFullPath(outputPath);
+        string? dir = Path.GetDirectoryName(full);
+        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+
         string tmp = $"{full}.tmp.{Guid.NewGuid():N}";
         try
         {
-            using (var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
-            {
-                fs.Write([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
-                WriteChunk(fs, "IHDR", ihdr);
-                WriteChunk(fs, "IDAT", idatPayload);
-                WriteChunk(fs, "IEND", ReadOnlySpan<byte>.Empty);
-            }
+            File.WriteAllBytes(tmp, pngBytes);
             File.Move(tmp, full, overwrite: true);
         }
         catch

@@ -3,6 +3,8 @@
 
 using System.Buffers.Binary;
 using System.Net;
+using System.Net.Http.Headers;
+using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using DiffusionForge.Core;
@@ -34,6 +36,7 @@ public static class TestRunner
             Test("ModelPackagerStreamsCleanRoomBundleAndNativeGguf", () => TestModelPackager(tempRoot));
             Test("NativeCleanRoomTokenizerAndBclPngWriter", () => TestNativeTokenizerAndPng(tempRoot));
             Test("NativeImageGeneratorEndToEndCleanRoomAndPortableBundle", () => TestNativeImageGeneratorEndToEnd(tempRoot));
+            Test("NativeHttpApiServerOpenAiGenerationAuthAndForgeEndpoints", () => TestNativeHttpApiServerEndToEndAsync(tempRoot).GetAwaiter().GetResult());
         }
         finally
         {
@@ -627,6 +630,117 @@ public static class TestRunner
         var probeP = DatasetFoundry.ProbeImageFile(outPortable);
         Assert(probeP.IsStaticImage && probeP.Format == FoundryMediaFormat.Png && probeP.Width == 32 && probeP.Height == 32,
             $"Standalone portable HavenBundle native generation failed: {probeP.Format} {probeP.Width}x{probeP.Height}");
+    }
+
+    private static async Task TestNativeHttpApiServerEndToEndAsync(string root)
+    {
+        // Reuse the synthetic portable HavenBundle already generated in native_gen_proj
+        string bundlePath = Path.Combine(root, "native_gen_proj", "out", "tiny_native_bundle.safetensors");
+        string apiWorkDir = Path.Combine(root, "api_workspace");
+        string apiOutDir = Path.Combine(apiWorkDir, "out");
+        Directory.CreateDirectory(apiOutDir);
+        string localBundle = Path.Combine(apiOutDir, "tiny_native_bundle.safetensors");
+        File.Copy(bundlePath, localBundle);
+
+        int freePort;
+        using (var probeSock = new TcpListener(IPAddress.Loopback, 0))
+        {
+            probeSock.Start();
+            freePort = ((IPEndPoint)probeSock.LocalEndpoint).Port;
+        }
+
+        const string secret = "forge-secret-key-987";
+        await using var server = new DiffusionForgeApiServer(new DiffusionForgeApiOptions
+        {
+            TargetPath = apiWorkDir,
+            Host = "127.0.0.1",
+            Port = freePort,
+            ApiKey = secret,
+            DefaultModelPath = localBundle,
+            EnableForgeEndpoints = true,
+            EnableCors = true
+        });
+        server.Start();
+
+        using var http = new HttpClient { BaseAddress = new Uri(server.BaseUrl), Timeout = TimeSpan.FromSeconds(30) };
+
+        // 1. Public /health check (no auth required)
+        var healthResp = await http.GetAsync("/health");
+        Assert(healthResp.StatusCode == HttpStatusCode.OK, $"Expected 200 on /health, got {healthResp.StatusCode}");
+        using (var hdoc = JsonDocument.Parse(await healthResp.Content.ReadAsStringAsync()))
+        {
+            Assert(hdoc.RootElement.GetProperty("zero_python_inference").GetBoolean(), "Expected zero_python_inference=true");
+            Assert(hdoc.RootElement.GetProperty("auth_required").GetBoolean(), "Expected auth_required=true");
+            Assert(hdoc.RootElement.GetProperty("loaded_model").GetString() == "tiny_native_bundle", "Expected hot-loaded tiny_native_bundle");
+        }
+
+        // 2. Unauthorized /v1/models check -> 401
+        var unauthResp = await http.GetAsync("/v1/models");
+        Assert(unauthResp.StatusCode == HttpStatusCode.Unauthorized, $"Expected 401 without Bearer key, got {unauthResp.StatusCode}");
+
+        // 3. Authorized /v1/models check -> 200 listing hot model
+        http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", secret);
+        var modelsResp = await http.GetAsync("/v1/models");
+        Assert(modelsResp.StatusCode == HttpStatusCode.OK, $"Expected 200 on /v1/models, got {modelsResp.StatusCode}");
+        using (var mdoc = JsonDocument.Parse(await modelsResp.Content.ReadAsStringAsync()))
+        {
+            var arr = mdoc.RootElement.GetProperty("data");
+            Assert(arr.GetArrayLength() >= 1 && arr[0].GetProperty("id").GetString() == "tiny_native_bundle", "Expected tiny_native_bundle in /v1/models");
+            Assert(arr[0].GetProperty("loaded_in_ram").GetBoolean(), "Expected loaded_in_ram=true");
+        }
+
+        // 4. OpenAI-compatible POST /v1/images/generations (b64_json)
+        var genBodyB64 = new StringContent(
+            """{"model":"tiny_native_bundle","prompt":"cobalt mountain sunrise","negative_prompt":"blurry","size":"32x32","steps":2,"cfg_scale":3.0,"seed":42,"response_format":"b64_json"}""",
+            Encoding.UTF8, "application/json");
+        var genRespB64 = await http.PostAsync("/v1/images/generations", genBodyB64);
+        Assert(genRespB64.StatusCode == HttpStatusCode.OK, $"Expected 200 on b64_json generation, got {genRespB64.StatusCode}");
+        using (var gdoc = JsonDocument.Parse(await genRespB64.Content.ReadAsStringAsync()))
+        {
+            string b64 = gdoc.RootElement.GetProperty("data")[0].GetProperty("b64_json").GetString()!;
+            byte[] pngBytes = Convert.FromBase64String(b64);
+            string tmpPng = Path.Combine(apiWorkDir, "api_b64.png");
+            File.WriteAllBytes(tmpPng, pngBytes);
+            var pr = DatasetFoundry.ProbeImageFile(tmpPng);
+            Assert(pr.IsStaticImage && pr.Format == FoundryMediaFormat.Png && pr.Width == 32 && pr.Height == 32, "b64_json did not decode to valid 32x32 PNG");
+        }
+
+        // 5. Raw PNG response_format="png"
+        var genBodyPng = new StringContent(
+            """{"prompt":"silver forest lake","size":"32x32","steps":2,"cfg_scale":2.5,"seed":9,"response_format":"png"}""",
+            Encoding.UTF8, "application/json");
+        var genRespPng = await http.PostAsync("/v1/images/generations", genBodyPng);
+        Assert(genRespPng.StatusCode == HttpStatusCode.OK && genRespPng.Content.Headers.ContentType?.MediaType == "image/png",
+            $"Expected 200 image/png, got {genRespPng.StatusCode} ({genRespPng.Content.Headers.ContentType})");
+        string rawPngPath = Path.Combine(apiWorkDir, "api_raw.png");
+        File.WriteAllBytes(rawPngPath, await genRespPng.Content.ReadAsByteArrayAsync());
+        var prRaw = DatasetFoundry.ProbeImageFile(rawPngPath);
+        Assert(prRaw.IsStaticImage && prRaw.Format == FoundryMediaFormat.Png && prRaw.Width == 32 && prRaw.Height == 32, "Raw image/png response invalid");
+
+        // 6. URL response_format="url" + GET /v1/images/files/{name}
+        var genBodyUrl = new StringContent(
+            """{"prompt":"cobalt forge","size":"32x32","steps":2,"seed":10,"response_format":"url"}""",
+            Encoding.UTF8, "application/json");
+        var genRespUrl = await http.PostAsync("/v1/images/generations", genBodyUrl);
+        Assert(genRespUrl.StatusCode == HttpStatusCode.OK, "Expected 200 on url generation");
+        string imgUrl;
+        using (var udoc = JsonDocument.Parse(await genRespUrl.Content.ReadAsStringAsync()))
+        {
+            imgUrl = udoc.RootElement.GetProperty("data")[0].GetProperty("url").GetString()!;
+        }
+        var fetchResp = await http.GetAsync(imgUrl);
+        Assert(fetchResp.StatusCode == HttpStatusCode.OK && fetchResp.Content.Headers.ContentType?.MediaType == "image/png", "URL fetch failed");
+
+        // 7. Forge studio blueprint & jobs endpoints + path traversal jail check
+        var bpResp = await http.GetAsync("/v1/forge/blueprint?mode=clean-room&preset=micro");
+        Assert(bpResp.StatusCode == HttpStatusCode.OK, "Expected 200 on /v1/forge/blueprint");
+        Assert((await bpResp.Content.ReadAsStringAsync()).Contains("total_owned_parameters"), "Blueprint JSON missing total_owned_parameters");
+
+        var escapeResp = await http.GetAsync("/v1/forge/inspect?path=../../outside.safetensors");
+        Assert(escapeResp.StatusCode == HttpStatusCode.Forbidden, $"Expected 403 on path traversal escape, got {escapeResp.StatusCode}");
+
+        var jobsResp = await http.GetAsync("/v1/forge/jobs");
+        Assert(jobsResp.StatusCode == HttpStatusCode.OK, "Expected 200 on /v1/forge/jobs");
     }
 
     private static void WriteSyntheticSafeTensors(

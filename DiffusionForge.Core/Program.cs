@@ -33,6 +33,7 @@ public static class Program
                 "tokenize" => RunTokenize(rest),
                 "train" => RunTrainAsync(rest).GetAwaiter().GetResult(),
                 "generate" => RunGenerateAsync(rest).GetAwaiter().GetResult(),
+                "serve" => RunServeAsync(rest).GetAwaiter().GetResult(),
                 "package" => RunPackage(rest),
                 "inspect" => RunInspect(rest),
                 "export-gguf" => RunExportGguf(rest),
@@ -270,6 +271,65 @@ public static class Program
         return 0;
     }
 
+    private static async Task<int> RunServeAsync(string[] args)
+    {
+        if (args.Length < 1)
+        {
+            Console.Error.WriteLine("Usage: diffusion-forge serve <project_dir|bundle.safetensors> [--host 127.0.0.1] [--port 18810] [--api-key <secret>] [--model <ckpt.safetensors>] [--inference-only] [--no-cors]");
+            return 2;
+        }
+
+        string target = Path.GetFullPath(args[0]);
+        string host = GetStringArg(args, "--host", "127.0.0.1");
+        int port = GetIntArg(args, "--port", 18810);
+        string? apiKey = GetStringArgOrNull(args, "--api-key");
+        string? modelPath = GetStringArgOrNull(args, "--model");
+        bool inferenceOnly = HasFlag(args, "--inference-only");
+        bool enableCors = !HasFlag(args, "--no-cors");
+
+        var log = new Progress<string>(Console.WriteLine);
+        await using var server = new DiffusionForgeApiServer(new DiffusionForgeApiOptions
+        {
+            TargetPath = target,
+            Host = host,
+            Port = port,
+            ApiKey = apiKey,
+            DefaultModelPath = modelPath,
+            EnableForgeEndpoints = !inferenceOnly,
+            EnableCors = enableCors
+        }, log);
+
+        server.Start();
+        Console.WriteLine();
+        Console.WriteLine($"  OpenAI Base URL : {server.BaseUrl}/v1");
+        Console.WriteLine($"  Health Check    : {server.BaseUrl}/health");
+        Console.WriteLine($"  Models List     : {server.BaseUrl}/v1/models");
+        Console.WriteLine($"  Image Gen API   : POST {server.BaseUrl}/v1/images/generations");
+        if (!inferenceOnly)
+            Console.WriteLine($"  Forge Ops API   : {server.BaseUrl}/v1/forge/(blueprint|doctor|init|curate|tokenize|train|package|jobs)");
+        Console.WriteLine("  Press Ctrl+C to stop server cleanly.");
+
+        using var stopSignal = new CancellationTokenSource();
+        ConsoleCancelEventHandler handler = (_, e) =>
+        {
+            e.Cancel = true;
+            stopSignal.Cancel();
+        };
+        Console.CancelKeyPress += handler;
+        try
+        {
+            await Task.Delay(Timeout.Infinite, stopSignal.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) { }
+        finally
+        {
+            Console.CancelKeyPress -= handler;
+        }
+
+        Console.WriteLine("[API] Shutting down Diffusion Forge API server...");
+        return 0;
+    }
+
     private static int RunPackage(string[] args)
     {
         if (args.Length < 2)
@@ -443,6 +503,7 @@ public static class Program
               tokenize     <shards_or_raw_dir> <out_tokenizer.json> [--vocab-size 4096]
               train        <project_dir> [--phase all|vae|precache|dit] [--stage 1|2|3] [--synthetic] [--max-steps N]
               generate     <project_dir|bundle.safetensors> --prompt "..." [--negative "..."] [--out sample.png] [--steps 28] [--cfg 5.0] [--seed 42]
+              serve        <project_dir|bundle.safetensors> [--host 127.0.0.1] [--port 18810] [--api-key <secret>] [--inference-only]
               package      <project_dir> <out.safetensors> [--precision bf16|fp16|fp32] [--gguf out.gguf] [--quant q8_0|bf16|f16|f32]
               inspect      <model.safetensors|model.gguf> [--json]
               export-gguf  <in.safetensors> <out.gguf> [--quant q8_0|bf16|f16|f32] [--backbone-only]

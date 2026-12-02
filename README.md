@@ -20,6 +20,7 @@ Everything that does not strictly require GPU/TPU autograd runs **100% natively 
 | Clean-Room Dataset Tokenizer Training (`tokenizer.json`) | **Native `.NET 10` C#** (`CleanRoomTokenizer`) | **No** |
 | Clean-Room Prompt-to-Image Generation + PNG Encoding | **Native `.NET 10` SIMD C#** (`NativeImageGenerator` + `NativePngWriter`) | **No** |
 | `HavenBundle` SafeTensors Packaging, Audit & GGUF v3 Q8_0 Export | **Native `.NET 10` C#** | **No** |
+| OpenAI-Compatible HTTP/REST API Server (`serve`, hot-RAM weights) | **Native `.NET 10` C#** (`DiffusionForgeApiServer`) | **No** |
 | GPU/TPU Backpropagation (KL-VAE & Rectified Flow DiT Autograd) | Single minimal `train_kernel.py` | Only during training |
 
 ## The 5-Step From-Scratch Workflow
@@ -71,6 +72,26 @@ dotnet run -- train ./my_model --phase all
 dotnet run -- generate ./my_model --prompt "your prompt here" --out ./my_model/out/sample.png
 dotnet run -- package ./my_model ./my_model/out/my_model_bundle.safetensors --gguf ./my_model/out/my_model-q8_0.gguf
 dotnet run -- generate ./my_model/out/my_model_bundle.safetensors --prompt "portable single-file generation" --out ./sample2.png
+
+# 6. Serve your trained model over an OpenAI-compatible Native HTTP API (Zero Python!)
+dotnet run -- serve ./my_model/out/my_model_bundle.safetensors --port 18810 --api-key "my-secret-key"
+```
+
+## Built-In Native HTTP API (`serve`)
+
+Launch from the CLI (`diffusion-forge serve ...`) or click **Start API Server** right inside the WPF Studio (Tab 4 or Titlebar pill). Models stay hot-loaded in RAM across requests with zero Python dependencies:
+
+- `GET /health` — liveness, active hot model, job counts, license header
+- `GET /v1/models` — OpenAI-compatible model catalog
+- `POST /v1/images/generations` — OpenAI-compatible prompt-to-image endpoint (`prompt`, `negative_prompt`, `model`, `n`, `size`, `steps`, `cfg_scale`, `seed`, `response_format: "b64_json" | "png" | "url"`)
+- `GET /v1/forge/blueprint`, `GET /v1/forge/doctor`, `POST /v1/forge/init`, `POST /v1/forge/curate`, `POST /v1/forge/tokenize`, `POST /v1/forge/train`, `POST /v1/forge/package`, `GET/DELETE /v1/forge/jobs/{id}` (disable with `--inference-only`)
+
+```bash
+curl -X POST http://127.0.0.1:18810/v1/images/generations \
+  -H "Authorization: Bearer my-secret-key" \
+  -H "Content-Type: application/json" \
+  -d '{"prompt":"cobalt mountain sunrise","size":"128x128","steps":20,"cfg_scale":5.0,"response_format":"png"}' \
+  --output generated.png
 ```
 
 ## License
