@@ -12,6 +12,7 @@
     <UseWPF>true</UseWPF>
     <AssemblyName>DiffusionForge</AssemblyName>
     <RootNamespace>DiffusionForge.App</RootNamespace>
+    <ValidateExecutableReferencesMatchSelfContained>false</ValidateExecutableReferencesMatchSelfContained>
   </PropertyGroup>
 
 </Project>

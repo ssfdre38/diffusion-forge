@@ -408,6 +408,15 @@ public static class TestRunner
         var probe = DatasetFoundry.ProbeImageFile(pngPath);
         Assert(probe.IsStaticImage && probe.Format == FoundryMediaFormat.Png && probe.Width == 32 && probe.Height == 32,
             $"NativePngWriter produced invalid PNG: fmt={probe.Format}, {probe.Width}x{probe.Height}, reason={probe.ErrorReason}");
+
+        // Verify TrainFromDataset picks up .txt-only caption directories natively
+        string txtOnlyDir = Path.Combine(root, "txt_only_caps");
+        Directory.CreateDirectory(txtOnlyDir);
+        File.WriteAllText(Path.Combine(txtOnlyDir, "c1.txt"), "obsidian turbine foundry");
+        File.WriteAllText(Path.Combine(txtOnlyDir, "c2.txt"), "foundry obsidian glow");
+        var dsTok = CleanRoomTokenizer.TrainFromDataset(null, txtOnlyDir, vocabSize: 128);
+        Assert(dsTok.Vocab.ContainsKey("obsidian") && dsTok.Vocab.ContainsKey("foundry"),
+            "TrainFromDataset must ingest captions from .txt-only directories");
     }
 
     private static void TestNativeImageGeneratorEndToEnd(string root)

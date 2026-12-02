@@ -262,15 +262,16 @@ public static class NativeImageGenerator
         if (latSide % ditCfg.PatchSize != 0) latSide = ((latSide + ditCfg.PatchSize - 1) / ditCfg.PatchSize) * ditCfg.PatchSize;
         int outRes = latSide * vaeCfg.DownsampleFactor;
 
-        log?.Report($"[Native C#] Encoding prompt ({ditCfg.MaxTextTokens} toks, {textCfg.Depth}L Text Transformer)...");
-        var (cIds, cMask) = loaded.Tokenizer.Encode(prompt, ditCfg.MaxTextTokens);
+        int maxTok = Math.Max(2, Math.Min(ditCfg.MaxTextTokens, textCfg.MaxTokens));
+        log?.Report($"[Native C#] Encoding prompt ({maxTok} toks, {textCfg.Depth}L Text Transformer)...");
+        var (cIds, cMask) = loaded.Tokenizer.Encode(prompt, maxTok);
         float[] condEmb = RunTextEncoder(textStore, textCfg, cIds, cMask);
 
         float[] uncondEmb;
         bool[] uncondMask;
         if (!string.IsNullOrWhiteSpace(negativePrompt))
         {
-            var (uIds, uMask) = loaded.Tokenizer.Encode(negativePrompt, ditCfg.MaxTextTokens);
+            var (uIds, uMask) = loaded.Tokenizer.Encode(negativePrompt, maxTok);
             uncondEmb = RunTextEncoder(textStore, textCfg, uIds, uMask);
             uncondMask = uMask;
         }
@@ -464,12 +465,12 @@ public static class NativeImageGenerator
                     }
                     float inv = sumExp > 0f ? 1f / sumExp : 0f;
                     int outBase = qi * d + hOff;
+                    Span<float> outSlice = attnOut.AsSpan(outBase, hd);
                     for (int ki = 0; ki < t; ki++)
                     {
                         float w = scores[ki] * inv;
                         if (w == 0f) continue;
-                        int vBase = ki * 3 * d + 2 * d + hOff;
-                        for (int j = 0; j < hd; j++) attnOut[outBase + j] += w * qkv[vBase + j];
+                        AxpySpan(outSlice, qkv.AsSpan(ki * 3 * d + 2 * d + hOff, hd), w);
                     }
                 }
             });
@@ -741,18 +742,52 @@ public static class NativeImageGenerator
         return sum;
     }
 
+    private static void AxpySpan(Span<float> dst, ReadOnlySpan<float> src, float scale)
+    {
+        int len = dst.Length;
+        int vecLen = Vector<float>.Count;
+        int i = 0;
+        if (len >= vecLen)
+        {
+            var vScale = new Vector<float>(scale);
+            while (i <= len - vecLen)
+            {
+                var vDst = new Vector<float>(dst.Slice(i, vecLen));
+                var vSrc = new Vector<float>(src.Slice(i, vecLen));
+                (vDst + vSrc * vScale).CopyTo(dst.Slice(i, vecLen));
+                i += vecLen;
+            }
+        }
+        for (; i < len; i++) dst[i] += scale * src[i];
+    }
+
     private static float[] Linear(float[] x, int rows, int inDim, float[] w, float[] bias, int outDim)
     {
         float[] y = new float[rows * outDim];
-        Parallel.For(0, rows, r =>
+        if (rows >= 4)
         {
-            ReadOnlySpan<float> xRow = x.AsSpan(r * inDim, inDim);
-            int yOff = r * outDim;
-            for (int o = 0; o < outDim; o++)
+            Parallel.For(0, rows, r =>
             {
-                y[yOff + o] = bias[o] + DotSpan(xRow, w.AsSpan(o * inDim, inDim));
-            }
-        });
+                ReadOnlySpan<float> xRow = x.AsSpan(r * inDim, inDim);
+                int yOff = r * outDim;
+                for (int o = 0; o < outDim; o++)
+                {
+                    y[yOff + o] = bias[o] + DotSpan(xRow, w.AsSpan(o * inDim, inDim));
+                }
+            });
+        }
+        else
+        {
+            Parallel.For(0, outDim, o =>
+            {
+                ReadOnlySpan<float> wRow = w.AsSpan(o * inDim, inDim);
+                float b = bias[o];
+                for (int r = 0; r < rows; r++)
+                {
+                    y[r * outDim + o] = b + DotSpan(x.AsSpan(r * inDim, inDim), wRow);
+                }
+            });
+        }
         return y;
     }
 
@@ -777,51 +812,64 @@ public static class NativeImageGenerator
         float[] y = new float[outCh * hw];
         if (kernel == 1 && pad == 0)
         {
+            // Transpose [inCh, hw] -> [hw, inCh] once so every output channel/pixel is a SIMD Vector<float> dot product
+            float[] xHwC = new float[hw * inCh];
+            for (int ic = 0; ic < inCh; ic++)
+            {
+                int srcBase = ic * hw;
+                for (int p = 0; p < hw; p++) xHwC[p * inCh + ic] = x[srcBase + p];
+            }
             Parallel.For(0, outCh, oc =>
             {
                 float b = bias[oc];
                 int yBase = oc * hw;
-                for (int i = 0; i < hw; i++) y[yBase + i] = b;
-                for (int ic = 0; ic < inCh; ic++)
+                ReadOnlySpan<float> wRow = weight.AsSpan(oc * inCh, inCh);
+                for (int p = 0; p < hw; p++)
                 {
-                    float wVal = weight[oc * inCh + ic];
-                    int xBase = ic * hw;
-                    for (int i = 0; i < hw; i++) y[yBase + i] += wVal * x[xBase + i];
+                    y[yBase + p] = b + DotSpan(xHwC.AsSpan(p * inCh, inCh), wRow);
                 }
             });
             return y;
         }
 
+        // Fast im2col [hw, inCh * k * k] + SIMD Vector<float> GEMM against weight [outCh, inCh * k * k]
         int kk = kernel * kernel;
+        int colDim = inCh * kk;
+        float[] col = new float[hw * colDim];
+        Parallel.For(0, h, oy =>
+        {
+            for (int ox = 0; ox < w; ox++)
+            {
+                int colBase = (oy * w + ox) * colDim;
+                for (int ic = 0; ic < inCh; ic++)
+                {
+                    int xCh = ic * hw;
+                    int dstIc = colBase + ic * kk;
+                    for (int ky = 0; ky < kernel; ky++)
+                    {
+                        int iy = oy + ky - pad;
+                        if ((uint)iy >= (uint)h) continue;
+                        int xRow = xCh + iy * w;
+                        int dstRow = dstIc + ky * kernel;
+                        for (int kx = 0; kx < kernel; kx++)
+                        {
+                            int ix = ox + kx - pad;
+                            if ((uint)ix >= (uint)w) continue;
+                            col[dstRow + kx] = x[xRow + ix];
+                        }
+                    }
+                }
+            }
+        });
+
         Parallel.For(0, outCh, oc =>
         {
             float b = bias[oc];
             int yBase = oc * hw;
-            for (int oy = 0; oy < h; oy++)
+            ReadOnlySpan<float> wRow = weight.AsSpan(oc * colDim, colDim);
+            for (int p = 0; p < hw; p++)
             {
-                for (int ox = 0; ox < w; ox++)
-                {
-                    float sum = b;
-                    for (int ic = 0; ic < inCh; ic++)
-                    {
-                        int wBase = (oc * inCh + ic) * kk;
-                        int xCh = ic * hw;
-                        for (int ky = 0; ky < kernel; ky++)
-                        {
-                            int iy = oy + ky - pad;
-                            if ((uint)iy >= (uint)h) continue;
-                            int xRow = xCh + iy * w;
-                            int wRow = wBase + ky * kernel;
-                            for (int kx = 0; kx < kernel; kx++)
-                            {
-                                int ix = ox + kx - pad;
-                                if ((uint)ix >= (uint)w) continue;
-                                sum += x[xRow + ix] * weight[wRow + kx];
-                            }
-                        }
-                    }
-                    y[yBase + oy * w + ox] = sum;
-                }
+                y[yBase + p] = b + DotSpan(col.AsSpan(p * colDim, colDim), wRow);
             }
         });
         return y;
@@ -923,12 +971,12 @@ public static class NativeImageGenerator
                 }
                 float inv = sumExp > 0f ? 1f / sumExp : 0f;
                 int outBase = qi * d + hOff;
+                Span<float> outSlice = outBuf.AsSpan(outBase, hd);
                 for (int ki = 0; ki < kvLen; ki++)
                 {
                     float wt = scores[ki] * inv;
                     if (wt == 0f) continue;
-                    int vBase = ki * d + hOff;
-                    for (int j = 0; j < hd; j++) outBuf[outBase + j] += wt * v[vBase + j];
+                    AxpySpan(outSlice, v.AsSpan(ki * d + hOff, hd), wt);
                 }
             }
         });
@@ -1102,15 +1150,33 @@ public static class NativeImageGenerator
 
     private static void AddInPlace(float[] dst, float[] add)
     {
-        for (int i = 0; i < dst.Length; i++) dst[i] += add[i];
+        int len = dst.Length;
+        int vecLen = Vector<float>.Count;
+        int i = 0;
+        while (i <= len - vecLen)
+        {
+            (new Vector<float>(dst, i) + new Vector<float>(add, i)).CopyTo(dst, i);
+            i += vecLen;
+        }
+        for (; i < len; i++) dst[i] += add[i];
     }
 
     private static void AddGatedInPlace(float[] dst, float[] add, int rows, int d, ReadOnlySpan<float> gate)
     {
+        int vecLen = Vector<float>.Count;
         for (int r = 0; r < rows; r++)
         {
             int off = r * d;
-            for (int j = 0; j < d; j++) dst[off + j] += gate[j] * add[off + j];
+            int j = 0;
+            while (j <= d - vecLen)
+            {
+                var vDst = new Vector<float>(dst, off + j);
+                var vAdd = new Vector<float>(add, off + j);
+                var vGate = new Vector<float>(gate.Slice(j, vecLen));
+                (vDst + vAdd * vGate).CopyTo(dst, off + j);
+                j += vecLen;
+            }
+            for (; j < d; j++) dst[off + j] += gate[j] * add[off + j];
         }
     }
 

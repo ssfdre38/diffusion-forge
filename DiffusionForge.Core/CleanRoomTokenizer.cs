@@ -113,6 +113,16 @@ public sealed partial class CleanRoomTokenizer
                     captions.Add(Path.GetFileNameWithoutExtension(img).Replace('_', ' ').Replace('-', ' '));
                 }
             }
+
+            if (captions.Count == 0)
+            {
+                foreach (string txt in Directory.EnumerateFiles(rawDir, "*.txt", SearchOption.AllDirectories)
+                             .OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
+                {
+                    string c = File.ReadAllText(txt).Trim();
+                    if (!string.IsNullOrEmpty(c)) captions.Add(c);
+                }
+            }
         }
 
         return TrainFromCaptions(captions, vocabSize);

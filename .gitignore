@@ -5,5 +5,6 @@ obj/
 *.suo
 *.db
 publish/
+dist/
 output/
 staging/
