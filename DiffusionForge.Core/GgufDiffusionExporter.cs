@@ -176,11 +176,16 @@ public static class GgufDiffusionExporter
     /// <summary>Optional external haven-diffusion / sd-cli detector for K-quant formats (Q4_K, Q5_K, Q6_K).</summary>
     public static string? TryLocateSdCli()
     {
+        string? envPath = Environment.GetEnvironmentVariable("SD_CLI_PATH");
+        if (!string.IsNullOrWhiteSpace(envPath) && File.Exists(envPath)) return envPath;
+
+        string exeName = OperatingSystem.IsWindows() ? "sd-cli.exe" : "sd-cli";
+        string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         foreach (string candidate in new[]
         {
-            @"C:\Users\admin\source\haven-diffusion\build\bin\Release\sd-cli.exe",
-            @"C:\Users\admin\source\haven-diffusion\build\bin\sd-cli.exe",
-            @"C:\Users\admin\source\haven-diffusion\sd-cli.exe"
+            Path.Combine(home, "source", "haven-diffusion", "build", "bin", "Release", exeName),
+            Path.Combine(home, "source", "haven-diffusion", "build", "bin", exeName),
+            Path.Combine(home, "source", "haven-diffusion", exeName)
         })
         {
             if (File.Exists(candidate)) return candidate;
