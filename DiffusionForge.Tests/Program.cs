@@ -302,6 +302,21 @@ public static class TestRunner
         Assert(tpuBundle.Files.ContainsKey("provision_tpu.sh") && tpuBundle.Files.ContainsKey("run_tpu_scratch.sh"), "Missing TPU launch scripts");
         Assert(tpuBundle.Files.Keys.Count(k => k.EndsWith(".py", StringComparison.OrdinalIgnoreCase)) == 1, "TPU workspace must also emit only 1 Python file");
         Assert(tpuBundle.Files["requirements.txt"].Contains("diffusers"), "Hybrid requirements.txt should include diffusers");
+
+        // Cross-platform Linux safety: emitted .py and .sh files must use pure LF (\n) with zero CR (\r) and zero UTF-8 BOM!
+        foreach (string lfFile in new[] { "train_kernel.py", "provision_tpu.sh", "run_tpu_scratch.sh" })
+        {
+            byte[] rawBytes = File.ReadAllBytes(Path.Combine(tpuBundle.OutputDirectory, lfFile));
+            Assert(!(rawBytes.Length >= 3 && rawBytes[0] == 0xEF && rawBytes[1] == 0xBB && rawBytes[2] == 0xBF), $"{lfFile} must not have UTF-8 BOM");
+            Assert(!rawBytes.Contains((byte)'\r'), $"{lfFile} must use pure Unix LF line endings (zero CR bytes)");
+        }
+
+        // Cross-platform home & tilde path expansion
+        string homeRoot = FoundryPaths.GetDefaultProjectsRoot();
+        Assert(Path.IsPathRooted(homeRoot), $"Expected rooted default projects root, got '{homeRoot}'");
+        string expandedTilde = FoundryPaths.ExpandPath("~/my_model");
+        Assert(Path.IsPathRooted(expandedTilde) && expandedTilde.EndsWith("my_model", StringComparison.Ordinal),
+            $"Tilde expansion failed: '{expandedTilde}'");
     }
 
     private static void TestTelemetryParser()

@@ -143,7 +143,7 @@ public sealed class DiffusionForgeApiServer : IAsyncDisposable
         _options = options ?? throw new ArgumentNullException(nameof(options));
         _log = log;
 
-        string fullTarget = Path.GetFullPath(options.TargetPath);
+        string fullTarget = FoundryPaths.ExpandPath(options.TargetPath);
         if (File.Exists(fullTarget) && fullTarget.EndsWith(".safetensors", StringComparison.OrdinalIgnoreCase))
         {
             _standaloneBundlePath = fullTarget;
@@ -152,8 +152,8 @@ public sealed class DiffusionForgeApiServer : IAsyncDisposable
         else
         {
             _workspaceRoot = fullTarget;
-            _standaloneBundlePath = !string.IsNullOrWhiteSpace(options.DefaultModelPath) && File.Exists(options.DefaultModelPath)
-                ? Path.GetFullPath(options.DefaultModelPath)
+            _standaloneBundlePath = !string.IsNullOrWhiteSpace(options.DefaultModelPath) && File.Exists(FoundryPaths.ExpandPath(options.DefaultModelPath))
+                ? FoundryPaths.ExpandPath(options.DefaultModelPath)
                 : null;
         }
 
@@ -857,13 +857,14 @@ public sealed class DiffusionForgeApiServer : IAsyncDisposable
     private string ResolvePathInsideRoot(string userPath)
     {
         if (string.IsNullOrWhiteSpace(userPath)) return _workspaceRoot;
-        string full = Path.IsPathRooted(userPath)
-            ? Path.GetFullPath(userPath)
-            : Path.GetFullPath(Path.Combine(_workspaceRoot, userPath));
+        string trimmed = userPath.Trim();
+        string full = (trimmed.StartsWith('~') || trimmed.StartsWith("$HOME", StringComparison.Ordinal) || Path.IsPathRooted(trimmed))
+            ? FoundryPaths.ExpandPath(trimmed)
+            : Path.GetFullPath(Path.Combine(_workspaceRoot, trimmed));
 
         string rootNorm = _workspaceRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
         string fullWithSep = full.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
-        if (!fullWithSep.StartsWith(rootNorm, StringComparison.OrdinalIgnoreCase))
+        if (!fullWithSep.StartsWith(rootNorm, FoundryPaths.PathComparison))
         {
             throw new UnauthorizedAccessException($"Path '{userPath}' escapes configured API workspace root.");
         }

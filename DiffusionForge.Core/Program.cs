@@ -55,7 +55,7 @@ public static class Program
             return 2;
         }
 
-        string projectDir = Path.GetFullPath(args[0]);
+        string projectDir = FoundryPaths.ExpandPath(args[0]);
         var profile = ParseScratchProfile(args.Skip(1).ToArray()) with
         {
             ProjectDir = projectDir,
@@ -196,8 +196,8 @@ public static class Program
             return 2;
         }
 
-        string sourceDir = Path.GetFullPath(args[0]);
-        string outPath = Path.GetFullPath(args[1]);
+        string sourceDir = FoundryPaths.ExpandPath(args[0]);
+        string outPath = FoundryPaths.ExpandPath(args[1]);
         int vocabSize = GetIntArg(args, "--vocab-size", 4096);
         string? rawDir = GetStringArgOrNull(args, "--raw-dir");
 
@@ -279,7 +279,7 @@ public static class Program
             return 2;
         }
 
-        string target = Path.GetFullPath(args[0]);
+        string target = FoundryPaths.ExpandPath(args[0]);
         string host = GetStringArg(args, "--host", "127.0.0.1");
         int port = GetIntArg(args, "--port", 18810);
         string? apiKey = GetStringArgOrNull(args, "--api-key");

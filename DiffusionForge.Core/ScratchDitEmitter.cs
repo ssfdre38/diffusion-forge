@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-DiffusionForge-Commercial
 
 using System.Globalization;
+using System.Text;
 using System.Text.Json;
 
 namespace DiffusionForge.Core;
@@ -23,12 +24,14 @@ public sealed record EmittedScratchBundle
 /// </summary>
 public static class ScratchDitEmitter
 {
+    private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+
     public static EmittedScratchBundle Emit(ScratchDitProfile profile, string? outputDir = null)
     {
         ArgumentNullException.ThrowIfNull(profile);
         string targetDir = string.IsNullOrWhiteSpace(outputDir)
-            ? Path.GetFullPath(profile.ProjectDir)
-            : Path.GetFullPath(outputDir);
+            ? FoundryPaths.ExpandPath(profile.ProjectDir)
+            : FoundryPaths.ExpandPath(outputDir);
 
         var normalizedProfile = profile with { ProjectDir = targetDir };
         var estimate = DitBlueprint.Estimate(normalizedProfile);
@@ -37,15 +40,15 @@ public static class ScratchDitEmitter
         {
             ["project.json"] = JsonSerializer.Serialize(normalizedProfile, new JsonSerializerOptions { WriteIndented = true }),
             ["dit_config.json"] = BuildConfigJson(normalizedProfile, estimate),
-            ["requirements.txt"] = BuildRequirementsTxt(normalizedProfile),
-            ["train_kernel.py"] = BuildUnifiedTrainKernelPy(normalizedProfile),
-            ["README_MODEL.md"] = BuildReadmeMd(normalizedProfile, estimate)
+            ["requirements.txt"] = NormalizeLf(BuildRequirementsTxt(normalizedProfile)),
+            ["train_kernel.py"] = NormalizeLf(BuildUnifiedTrainKernelPy(normalizedProfile)),
+            ["README_MODEL.md"] = NormalizeLf(BuildReadmeMd(normalizedProfile, estimate))
         };
 
         if (normalizedProfile.Backend == ComputeTarget.CloudTpuXla)
         {
-            files["provision_tpu.sh"] = BuildProvisionTpuSh(normalizedProfile);
-            files["run_tpu_scratch.sh"] = BuildRunTpuSh(normalizedProfile);
+            files["provision_tpu.sh"] = NormalizeLf(BuildProvisionTpuSh(normalizedProfile));
+            files["run_tpu_scratch.sh"] = NormalizeLf(BuildRunTpuSh(normalizedProfile));
         }
 
         if (!string.IsNullOrWhiteSpace(outputDir))
@@ -53,7 +56,19 @@ public static class ScratchDitEmitter
             Directory.CreateDirectory(targetDir);
             foreach (var (name, content) in files)
             {
-                File.WriteAllText(Path.Combine(targetDir, name), content);
+                string dest = Path.Combine(targetDir, name);
+                File.WriteAllText(dest, content, Utf8NoBom);
+                if (!OperatingSystem.IsWindows() && name.EndsWith(".sh", StringComparison.OrdinalIgnoreCase))
+                {
+                    try
+                    {
+                        File.SetUnixFileMode(dest,
+                            UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+                            UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
+                            UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+                    }
+                    catch { }
+                }
             }
         }
 
@@ -65,6 +80,8 @@ public static class ScratchDitEmitter
             Files = files
         };
     }
+
+    private static string NormalizeLf(string text) => text.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n');
 
     private static string BuildRequirementsTxt(ScratchDitProfile p) => p.Mode == FoundryMode.CleanRoomScratch
         ? """

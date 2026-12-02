@@ -176,3 +176,56 @@ public sealed record GgufExportSummary
     public string ArchTag { get; init; } = "";
     public GgufQuantType EffectiveQuant { get; init; }
 }
+
+/// <summary>Cross-platform path utilities honoring Linux XDG_DATA_HOME / $HOME and Windows %USERPROFILE%.</summary>
+public static class FoundryPaths
+{
+    /// <summary>Case-sensitive on Linux, case-insensitive on Windows/macOS.</summary>
+    public static StringComparison PathComparison =>
+        OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
+
+    /// <summary>Returns the default user model projects root directory across Windows, Linux (XDG_DATA_HOME / $HOME), and macOS.</summary>
+    public static string GetDefaultProjectsRoot()
+    {
+        if (OperatingSystem.IsLinux())
+        {
+            string? xdgData = Environment.GetEnvironmentVariable("XDG_DATA_HOME");
+            if (!string.IsNullOrWhiteSpace(xdgData))
+            {
+                return Path.Combine(xdgData.Trim(), "diffusion-forge", "models");
+            }
+        }
+
+        string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        if (string.IsNullOrWhiteSpace(home))
+        {
+            home = Environment.GetEnvironmentVariable("HOME")
+                   ?? Environment.GetEnvironmentVariable("USERPROFILE")
+                   ?? Environment.CurrentDirectory;
+        }
+        return Path.Combine(home, "diffusion-forge-models");
+    }
+
+    /// <summary>Expands leading '~', '$HOME', or '%USERPROFILE%' and returns a normalized absolute path.</summary>
+    public static string ExpandPath(string rawPath)
+    {
+        if (string.IsNullOrWhiteSpace(rawPath)) return Environment.CurrentDirectory;
+        string p = rawPath.Trim();
+        string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        if (string.IsNullOrWhiteSpace(home))
+            home = Environment.GetEnvironmentVariable("HOME") ?? Environment.GetEnvironmentVariable("USERPROFILE") ?? "";
+
+        if (!string.IsNullOrEmpty(home))
+        {
+            if (p == "~") p = home;
+            else if (p.StartsWith("~/", StringComparison.Ordinal) || p.StartsWith("~\\", StringComparison.Ordinal))
+                p = Path.Combine(home, p[2..]);
+            else if (p.StartsWith("$HOME/", StringComparison.Ordinal) || p.StartsWith("$HOME\\", StringComparison.Ordinal))
+                p = Path.Combine(home, p[6..]);
+            else if (p.Equals("$HOME", StringComparison.Ordinal))
+                p = home;
+        }
+
+        return Path.GetFullPath(Environment.ExpandEnvironmentVariables(p));
+    }
+}

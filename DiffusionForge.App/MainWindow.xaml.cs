@@ -38,9 +38,7 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
-        _defaultProjectsRoot = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-            "diffusion-forge-models");
+        _defaultProjectsRoot = FoundryPaths.GetDefaultProjectsRoot();
         string defaultDir = Path.Combine(_defaultProjectsRoot, "my_image_model");
         ProjectDirBox.Text = defaultDir;
         SyncProjectPaths(defaultDir, "my_image_model");
