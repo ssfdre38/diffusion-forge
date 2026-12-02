@@ -21,7 +21,9 @@ Third-Party Notices & Runtime Tool Separation
    generate scripts targeting external third-party packages or services
    installed or configured separately by the end user, each governed by its
    own upstream license:
-   - PyTorch, torchvision, safetensors, and Pillow (Clean-Room local training & generation)
+   - PyTorch, torchvision, safetensors, and Pillow (used ONLY by the single minimal
+     train_kernel.py GPU/TPU training kernel; Clean-Room tokenizer training, image
+     generation, PNG encoding, dataset sharding, and GGUF export run 100% natively in .NET 10)
    - Hugging Face Diffusers, Transformers, SentencePiece & OpenXLA torch_xla
      (optional Hybrid Open-Latent and Cloud TPU training modes)
    - haven-server / Ollama / OpenAI-compatible Vision LLM endpoints

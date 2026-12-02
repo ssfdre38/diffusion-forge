@@ -2,57 +2,75 @@
 
 [![License](https://img.shields.io/badge/License-AGPLv3%20%7C%20Commercial%20%7C%20Resell-purple.svg)](#license)
 
-**Zero-Dependency From-Scratch Image Model Studio (.NET 10)**
+**Native-First, Zero-NuGet From-Scratch Image Model Studio (.NET 10)**
 
-Build a **brand-new image generation model completely from scratch using your own training images** — without downloading someone else's pretrained checkpoint or gluing five separate tools together.
+Build a **brand-new image generation model completely from scratch using your own training images** — without downloading someone else's pretrained checkpoint or drowning in Python glue scripts.
 
 Sibling pillar alongside `model-studio-ide` (LLMs) and `lora-forge` (LoRA adapters), dedicated 100% to **from-scratch image model creation**.
+
+## Minimal-Python, Native-First Architecture
+
+Everything that does not strictly require GPU/TPU autograd runs **100% natively in zero-NuGet `.NET 10` C#**:
+
+| Stage | Engine | Python Needed? |
+|---|---|---|
+| Blueprint, VRAM/GFLOPs Math & Project Init | **Native `.NET 10` C#** | **No** |
+| Image Header/EOF Audit, SHA-256 Dedupe & POSIX `.tar` Sharding | **Native `.NET 10` C#** | **No** |
+| Filename/Folder & Vision LLM Auto-Captioning | **Native `.NET 10` C#** | **No** |
+| Clean-Room Dataset Tokenizer Training (`tokenizer.json`) | **Native `.NET 10` C#** (`CleanRoomTokenizer`) | **No** |
+| Clean-Room Prompt-to-Image Generation + PNG Encoding | **Native `.NET 10` SIMD C#** (`NativeImageGenerator` + `NativePngWriter`) | **No** |
+| `HavenBundle` SafeTensors Packaging, Audit & GGUF v3 Q8_0 Export | **Native `.NET 10` C#** | **No** |
+| GPU/TPU Backpropagation (KL-VAE & Rectified Flow DiT Autograd) | Single minimal `train_kernel.py` | Only during training |
 
 ## The 5-Step From-Scratch Workflow
 
 1. **New Model & Setup (`init`, `blueprint`, `doctor`, `setup-venv`)**:
-   - **100% Clean-Room Mode (Default — Zero Pretrained Weights Anywhere!)**: Trains your own **Clean-Room KL-VAE** (`model_vae.py`), **Dataset Tokenizer + Text Transformer** (`model_text.py`), and **Rectified Flow Latent DiT** (`model_dit.py`: 2D Axial RoPE, QK-RMSNorm, SwiGLU, Cross-Attention, adaLN-Zero) strictly from your training images using only `torch`, `torchvision`, `safetensors`, and `pillow`.
+   - **100% Clean-Room Mode (Default — Zero Pretrained Weights Anywhere!)**: Emits just **one single minimal Python kernel (`train_kernel.py`)** strictly for GPU/TPU backpropagation of your own **Clean-Room KL-VAE**, **Text Transformer**, and **Rectified Flow Latent DiT** (2D Axial RoPE, QK-RMSNorm, SwiGLU, Cross-Attention, adaLN-Zero). Tokenizer training and full prompt-to-image generation run **100% natively in `.NET 10` C#**.
    - **Hybrid Open-Latent Mode**: Trains a brand-new Rectified Flow DiT generator from scratch while optionally pairing a frozen open 16-ch FLUX / 4-ch SDXL VAE + T5/CLIP encoder for faster 512px/1024px convergence on GPU or Cloud TPU `v6e`.
    - Size presets from **Micro (~27M DiT / 42.6M owned, 128px→256px single-GPU starter)** up to **XL (~1.6B DiT, 256px→512px→1024px)**.
    - Built-in **Environment Doctor** + one-click isolated project `.venv` setup.
 
-2. **Training Images (`caption`, `curate`)**:
+2. **Training Images (`caption`, `curate`, `tokenize`)**:
    - Parallel binary image header + EOF truncation auditor (`PNG` `IHDR`/`IEND`/`acTL`, `JPEG` `SOF`/EXIF/`FFD9`, `WebP`, `BMP`), SHA-256 deduplication, 64px aspect-ratio bucketing, and streaming **POSIX `ustar` `.tar` WebDataset sharding**.
    - **Instant zero-server filename/folder captioning** (`--fallback-from-filenames`) OR local Vision LLM auto-captioning via `haven-server` (Gemma 4 / Ava 4.5 SigLIP), Ollama, or OpenAI Vision.
+   - **Native C# Clean-Room Tokenizer (`tokenize`)** trains `out/tokenizer.json` directly from `.tar` shards or raw `.txt` captions with zero Python.
 
 3. **Train From Scratch (`train`)**:
-   - Launches and supervises **Phase 1 (Clean-Room KL-VAE)** and **Phase 2 (Rectified Flow `HavenDiT` + `CleanRoomTextEncoder`)** directly from inside the WPF Studio or CLI.
+   - Pre-builds `out/tokenizer.json` natively in C#, then launches and supervises `train_kernel.py` (**Phase 1 Clean-Room KL-VAE** and **Phase 2 Rectified Flow `HavenDiT` + `CleanRoomTextEncoder`**) directly from inside the WPF Studio or CLI.
    - Live step/loss/speed/LR KPIs, native WPF **Live Loss Curve**, and **Live Decoded Sample Preview PNGs** showing your brand-new model learning to draw images from noise in real time.
 
 4. **Generate & Test (`generate`)**:
-   - Prompt your newly trained model directly inside the app or CLI via built-in Rectified Flow Euler CFG sampling (`generate.py`) and inspect rendered PNGs immediately.
+   - Runs **100% natively in `.NET 10` SIMD C# (`NativeImageGenerator` + `NativePngWriter`) with ZERO Python required** for Clean-Room projects AND standalone portable **`HavenBundle` `.safetensors`** files!
+   - Executes `CleanRoomTokenizer` → `CleanRoomTextEncoder` → `HavenDiT` Rectified Flow Euler CFG → `CleanRoomVAE` Decoder → pure-BCL 24-bit RGB PNG directly inside the WPF Studio or CLI.
 
 5. **Package & Export (`package`, `inspect`, `export-gguf`)**:
-   - Streams your trained `HavenDiT` EMA + `CleanRoomVAE` + `CleanRoomTextEncoder` + `tokenizer.json` into a single portable **`HavenBundle` `.safetensors`** file (zero-copy inspectable) and optionally exports constant-RAM 2-pass **Native GGUF v3 (`Q8_0`/`BF16`/`F16`/`F32`)** with float precision guards.
+   - Streams your trained `HavenDiT` EMA + `CleanRoomVAE` + `CleanRoomTextEncoder` + `tokenizer.json` into a single portable **`HavenBundle` `.safetensors`** file (zero-copy inspectable, directly runnable by the Native C# generator!) and optionally exports constant-RAM 2-pass **Native GGUF v3 (`Q8_0`/`BF16`/`F16`/`F32`)** with float precision guards.
 
 ## Quick Start
 
 ```bash
 dotnet run                                                          # Launch 5-tab WPF Studio (Windows)
-dotnet run -- test                                                  # Run unit test suite (11 tests)
+dotnet run -- test                                                  # Run unit test suite (including live native C# PNG gen)
 
-# 1. Initialize a 100% Clean-Room Micro image model project
+# 1. Initialize a 100% Clean-Room Micro image model project (emits ONLY 1 thin train_kernel.py)
 dotnet run -- init ./my_model --name my_model --mode clean-room --preset micro
 
-# 2. Check local Python / PyTorch / GPU readiness (or bootstrap isolated .venv)
+# 2. Check local Python / PyTorch / GPU readiness (or bootstrap isolated .venv for training)
 dotnet run -- doctor --project ./my_model
 dotnet run -- setup-venv ./my_model
 
-# 3. Caption & pack your training images into WebDataset .tar shards
+# 3. Caption, shard & build vocabulary (100% Native C#, Zero Python!)
 dotnet run -- caption ./raw_images --fallback-from-filenames
 dotnet run -- curate ./raw_images ./my_model/shards --res 128 --min-side 128
+dotnet run -- tokenize ./my_model/shards ./my_model/out/tokenizer.json
 
-# 4. Train your brand-new VAE + Text Encoder + Rectified Flow DiT from scratch!
+# 4. Train your brand-new VAE + Text Encoder + Rectified Flow DiT on GPU/TPU
 dotnet run -- train ./my_model --phase all
 
-# 5. Generate new images from your brand-new model & package it cleanly
+# 5. Generate PNGs 100% natively in C# (Zero Python!) & package into portable SafeTensors/GGUF
 dotnet run -- generate ./my_model --prompt "your prompt here" --out ./my_model/out/sample.png
 dotnet run -- package ./my_model ./my_model/out/my_model_bundle.safetensors --gguf ./my_model/out/my_model-q8_0.gguf
+dotnet run -- generate ./my_model/out/my_model_bundle.safetensors --prompt "portable single-file generation" --out ./sample2.png
 ```
 
 ## License

@@ -848,6 +848,25 @@ public partial class MainWindow : Window
 
     private void RefreshCheckpoints_Click(object sender, RoutedEventArgs e) => RefreshCheckpointsList();
 
+    private void BrowseGenBundle_Click(object sender, RoutedEventArgs e)
+    {
+        var dlg = new OpenFileDialog
+        {
+            Title = "Select a Clean-Room HavenBundle or DiT SafeTensors Checkpoint",
+            Filter = "SafeTensors Models (*.safetensors)|*.safetensors"
+        };
+        if (dlg.ShowDialog() != true) return;
+
+        var list = (GenCheckpointBox.ItemsSource as IEnumerable<string>)?.ToList() ?? new List<string> { "(Auto — Latest Trained DiT)" };
+        if (!list.Contains(dlg.FileName, StringComparer.OrdinalIgnoreCase))
+        {
+            list.Add(dlg.FileName);
+            GenCheckpointBox.ItemsSource = list;
+        }
+        GenCheckpointBox.SelectedItem = dlg.FileName;
+        SetStatus($"Selected weights for Native C# generation: {Path.GetFileName(dlg.FileName)}", "#10B981");
+    }
+
     private void RefreshCheckpointsList()
     {
         string outDir = Path.Combine(ProjectDirBox.Text.Trim(), "out");
@@ -891,8 +910,8 @@ public partial class MainWindow : Window
         int seed = int.TryParse(GenSeedBox.Text, CultureInfo.InvariantCulture, out int sd) ? sd : 42;
         int res = int.TryParse(GenResBox.Text, CultureInfo.InvariantCulture, out int rs) ? rs : 0;
 
-        string? selectedCkpt = GenCheckpointBox.SelectedIndex > 0 && GenCheckpointBox.SelectedItem is string rel
-            ? Path.Combine(projDir, "out", rel)
+        string? selectedCkpt = GenCheckpointBox.SelectedIndex > 0 && GenCheckpointBox.SelectedItem is string sel
+            ? (Path.IsPathRooted(sel) ? sel : Path.Combine(projDir, "out", sel))
             : null;
 
         try

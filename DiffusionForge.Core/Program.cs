@@ -30,6 +30,7 @@ public static class Program
                 "setup-venv" => RunSetupVenvAsync(rest).GetAwaiter().GetResult(),
                 "curate" => RunCurateAsync(rest).GetAwaiter().GetResult(),
                 "caption" => RunCaptionAsync(rest).GetAwaiter().GetResult(),
+                "tokenize" => RunTokenize(rest),
                 "train" => RunTrainAsync(rest).GetAwaiter().GetResult(),
                 "generate" => RunGenerateAsync(rest).GetAwaiter().GetResult(),
                 "package" => RunPackage(rest),
@@ -184,6 +185,32 @@ public static class Program
         Console.WriteLine($"Vision Captioning Complete ({summary.ResolvedModel}): {summary.Directory}");
         Console.WriteLine($"  Total / Written     : {summary.TotalImages:N0} images | written={summary.Captioned:N0} skipped={summary.SkippedExisting:N0} refused={summary.SkippedRefusals:N0} failed={summary.Failed:N0}");
         return summary.Failed > 0 && summary.Captioned == 0 ? 1 : 0;
+    }
+
+    private static int RunTokenize(string[] args)
+    {
+        if (args.Length < 2)
+        {
+            Console.Error.WriteLine("Usage: diffusion-forge tokenize <shards_or_raw_dir> <out_tokenizer.json> [--vocab-size 4096] [--raw-dir <dir>]");
+            return 2;
+        }
+
+        string sourceDir = Path.GetFullPath(args[0]);
+        string outPath = Path.GetFullPath(args[1]);
+        int vocabSize = GetIntArg(args, "--vocab-size", 4096);
+        string? rawDir = GetStringArgOrNull(args, "--raw-dir");
+
+        bool looksLikeShards = Directory.Exists(sourceDir) &&
+                               Directory.EnumerateFiles(sourceDir, "*.tar", SearchOption.TopDirectoryOnly).Any();
+        var tok = CleanRoomTokenizer.TrainFromDataset(
+            looksLikeShards ? sourceDir : null,
+            looksLikeShards ? rawDir : sourceDir,
+            vocabSize);
+        tok.Save(outPath);
+
+        Console.WriteLine($"Trained Native C# Clean-Room Tokenizer (Zero Python): {outPath}");
+        Console.WriteLine($"  Vocabulary Size     : {tok.Vocab.Count:N0} / {vocabSize:N0} tokens");
+        return 0;
     }
 
     private static async Task<int> RunTrainAsync(string[] args)
@@ -404,7 +431,8 @@ public static class Program
     private static void PrintUsage()
     {
         Console.WriteLine("""
-            Diffusion Forge — Build Brand-New Image Models From Scratch With Your Training Images (.NET 10)
+            Diffusion Forge — Native-First From-Scratch Image Model Studio (.NET 10)
+            Everything except GPU/TPU backprop (train_kernel.py) runs 100% natively in C# (Zero Python).
             Commands:
               init         <project_dir> [--name my_model] [--mode clean-room|hybrid] [--preset micro|tiny|s|b|l|xl] [--backend local|tpu] [--images <raw_dir>]
               blueprint    [--mode clean-room|hybrid] [--preset micro|tiny|s|b|l|xl] [--backend local|tpu] [--json]
@@ -412,8 +440,9 @@ public static class Program
               setup-venv   <project_dir> [--python <path>]
               caption      <raw_dir> [--fallback-from-filenames] [--endpoint http://127.0.0.1:11436] [--style dense|tags] [--test-image img.png]
               curate       <raw_dir> <shards_dir> [--res 256] [--min-side 128] [--shard-size 1000] [--require-caption] [--json]
+              tokenize     <shards_or_raw_dir> <out_tokenizer.json> [--vocab-size 4096]
               train        <project_dir> [--phase all|vae|precache|dit] [--stage 1|2|3] [--synthetic] [--max-steps N]
-              generate     <project_dir> --prompt "..." [--out sample.png] [--steps 28] [--cfg 5.0] [--seed 42]
+              generate     <project_dir|bundle.safetensors> --prompt "..." [--negative "..."] [--out sample.png] [--steps 28] [--cfg 5.0] [--seed 42]
               package      <project_dir> <out.safetensors> [--precision bf16|fp16|fp32] [--gguf out.gguf] [--quant q8_0|bf16|f16|f32]
               inspect      <model.safetensors|model.gguf> [--json]
               export-gguf  <in.safetensors> <out.gguf> [--quant q8_0|bf16|f16|f32] [--backbone-only]

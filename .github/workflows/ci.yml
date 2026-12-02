@@ -18,25 +18,20 @@ jobs:
         run: dotnet build DiffusionForge.csproj -c Release
       - name: Run Unit Tests via Root Launcher
         run: dotnet run -c Release --no-build -- test
-      - name: Verify All Emitted From-Scratch Python Modules (Clean-Room & Hybrid)
+      - name: Verify Single Minimal Python Kernel (Clean-Room & Hybrid)
         run: |
           TMP_DIR=$(mktemp -d)
           for mode in clean-room hybrid; do
             for preset in micro tiny b xl; do
               dotnet run -c Release --no-build -- blueprint --mode "$mode" --preset "$preset" --json > /dev/null
               dotnet run -c Release --no-build -- init "$TMP_DIR/${mode}_${preset}_local" --mode "$mode" --preset "$preset" --backend local --name "ci_${preset}"
-              python3 -m py_compile \
-                "$TMP_DIR/${mode}_${preset}_local/model_vae.py" \
-                "$TMP_DIR/${mode}_${preset}_local/train_vae_scratch.py" \
-                "$TMP_DIR/${mode}_${preset}_local/model_text.py" \
-                "$TMP_DIR/${mode}_${preset}_local/model_dit.py" \
-                "$TMP_DIR/${mode}_${preset}_local/precache_latents.py" \
-                "$TMP_DIR/${mode}_${preset}_local/train_dit_scratch.py" \
-                "$TMP_DIR/${mode}_${preset}_local/generate.py"
+              PY_COUNT=$(find "$TMP_DIR/${mode}_${preset}_local" -maxdepth 1 -name '*.py' | wc -l)
+              test "$PY_COUNT" -eq 1
+              python3 -m py_compile "$TMP_DIR/${mode}_${preset}_local/train_kernel.py"
             done
           done
           dotnet run -c Release --no-build -- init "$TMP_DIR/tpu_b" --mode hybrid --preset b --backend tpu --tpu-type v6e-4 --name "ci_tpu_b"
-          python3 -m py_compile "$TMP_DIR/tpu_b/model_dit.py" "$TMP_DIR/tpu_b/precache_latents.py" "$TMP_DIR/tpu_b/train_dit_scratch.py" "$TMP_DIR/tpu_b/generate.py"
+          python3 -m py_compile "$TMP_DIR/tpu_b/train_kernel.py"
 
   build-and-test-windows:
     runs-on: windows-latest

@@ -284,14 +284,27 @@ public static class FoundryRuntime
                     ?? throw new InvalidOperationException("Python not found. Run 'doctor' or create a project .venv first.");
 
         string phase = options.Phase.Trim().ToLowerInvariant();
-        string shardsDir = string.IsNullOrWhiteSpace(options.ShardsDirOverride) ? "shards" : Path.GetFullPath(options.ShardsDirOverride);
+        string shardsDir = string.IsNullOrWhiteSpace(options.ShardsDirOverride) ? Path.Combine(dir, "shards") : Path.GetFullPath(options.ShardsDirOverride);
         string rawDir = !string.IsNullOrWhiteSpace(options.RawImagesDirOverride)
             ? Path.GetFullPath(options.RawImagesDirOverride)
             : (string.IsNullOrWhiteSpace(profile.RawImagesDir) ? "" : Path.GetFullPath(profile.RawImagesDir));
 
+        // Native C# Clean-Room Tokenizer pre-build (Zero Python!) before GPU/TPU backprop starts
+        if (profile.Mode == FoundryMode.CleanRoomScratch && !options.SyntheticSmokeTest)
+        {
+            string tokPath = Path.Combine(dir, "out", "tokenizer.json");
+            if (!File.Exists(tokPath))
+            {
+                log?.Report("[Native C#] Training CleanRoomTokenizer vocabulary from dataset captions...");
+                var tok = CleanRoomTokenizer.TrainFromDataset(shardsDir, rawDir, profile.CleanRoomVocabSize);
+                tok.Save(tokPath);
+                log?.Report($"[Native C#] Saved {tok.Vocab.Count:N0}-token vocabulary -> {tokPath}");
+            }
+        }
+
         if (phase is "vae" or "all" && profile.Mode == FoundryMode.CleanRoomScratch)
         {
-            var vaeArgs = new List<string> { "train_vae_scratch.py", "--config", "dit_config.json", "--shards-dir", shardsDir, "--output-dir", "out" };
+            var vaeArgs = new List<string> { "train_kernel.py", "--phase", "vae", "--config", "dit_config.json", "--shards-dir", shardsDir, "--output-dir", "out" };
             if (!string.IsNullOrWhiteSpace(rawDir)) { vaeArgs.Add("--raw-dir"); vaeArgs.Add(rawDir); }
             if (options.ResolutionOverride > 0) { vaeArgs.Add("--resolution"); vaeArgs.Add(options.ResolutionOverride.ToString(CultureInfo.InvariantCulture)); }
             if (options.MaxStepsOverride > 0) { vaeArgs.Add("--max-steps"); vaeArgs.Add(options.MaxStepsOverride.ToString(CultureInfo.InvariantCulture)); }
@@ -309,7 +322,7 @@ public static class FoundryRuntime
                 ? options.ResolutionOverride
                 : (profile.Stages.Count > 0 ? profile.Stages[Math.Clamp(options.Stage - 1, 0, profile.Stages.Count - 1)].Resolution : 256);
             string latOut = $"latents_{res}";
-            var preArgs = new List<string> { "precache_latents.py", "--shards-dir", shardsDir, "--out-dir", latOut, "--resolution", res.ToString(CultureInfo.InvariantCulture) };
+            var preArgs = new List<string> { "train_kernel.py", "--phase", "precache", "--shards-dir", shardsDir, "--latents-dir", latOut, "--resolution", res.ToString(CultureInfo.InvariantCulture) };
             if (!string.IsNullOrWhiteSpace(rawDir)) { preArgs.Add("--raw-dir"); preArgs.Add(rawDir); }
 
             log?.Report($"[Train] Pre-caching Hybrid latents at {res}px...");
@@ -322,7 +335,8 @@ public static class FoundryRuntime
             int stage = Math.Max(1, options.Stage);
             var ditArgs = new List<string>
             {
-                "train_dit_scratch.py",
+                "train_kernel.py",
+                "--phase", "dit",
                 "--config", "dit_config.json",
                 "--shards-dir", shardsDir,
                 "--output-dir", "out",
@@ -357,16 +371,43 @@ public static class FoundryRuntime
         return 0;
     }
 
-    /// <summary>Generates a brand-new PNG image using your trained from-scratch model.</summary>
+    /// <summary>
+    /// Generates a brand-new PNG image from your trained model.
+    /// Clean-Room models & HavenBundle files run 100% natively in .NET 10 C# (ZERO Python required!).
+    /// Only Hybrid Open-Latent models (requiring external HuggingFace FLUX/SDXL VAE + T5) fall back to train_kernel.py.
+    /// </summary>
     public static async Task<string> RunGenerateAsync(
         GenerateImageOptions options,
         IProgress<string>? log = null,
         CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(options);
-        string dir = Path.GetFullPath(options.ProjectDirectory);
+        string targetPath = Path.GetFullPath(options.ProjectDirectory);
+
+        // Allow passing a standalone HavenBundle .safetensors directly (ZERO project.json & ZERO Python!)
+        bool directFileBundle = File.Exists(targetPath) && targetPath.EndsWith(".safetensors", StringComparison.OrdinalIgnoreCase);
+        bool explicitBundle = !string.IsNullOrWhiteSpace(options.DitCheckpointPath) &&
+                              File.Exists(options.DitCheckpointPath) &&
+                              (options.DitCheckpointPath.EndsWith("_bundle.safetensors", StringComparison.OrdinalIgnoreCase) ||
+                               CheckpointInspector.Inspect(options.DitCheckpointPath).DetectedArchitecture == DiffusionArch.HavenBundle);
+
+        if (directFileBundle || explicitBundle)
+        {
+            var nativeResult = await NativeImageGenerator.GenerateAsync(options, log, ct).ConfigureAwait(false);
+            return nativeResult.OutputImagePath;
+        }
+
+        string dir = targetPath;
+        var profile = DitBlueprint.LoadProject(dir);
+
+        if (profile.Mode == FoundryMode.CleanRoomScratch)
+        {
+            var nativeResult = await NativeImageGenerator.GenerateAsync(options, log, ct).ConfigureAwait(false);
+            return nativeResult.OutputImagePath;
+        }
+
         string py = ResolvePythonExecutable(dir, options.PythonExecutable)
-                    ?? throw new InvalidOperationException("Python not found. Run 'doctor' or configure .venv first.");
+                    ?? throw new InvalidOperationException("Hybrid open-VAE generation requires Python + diffusers. Clean-Room models run 100% natively in C# with zero Python.");
 
         string outImg = string.IsNullOrWhiteSpace(options.OutputImagePath)
             ? Path.Combine(dir, "out", "generated", $"gen_{DateTime.Now:yyyyMMdd_HHmmss}_s{options.Seed}.png")
@@ -374,7 +415,8 @@ public static class FoundryRuntime
 
         var args = new List<string>
         {
-            "generate.py",
+            "train_kernel.py",
+            "--phase", "generate",
             "--config", "dit_config.json",
             "--output-dir", "out",
             "--prompt", options.Prompt,
@@ -384,21 +426,7 @@ public static class FoundryRuntime
             "--seed", options.Seed.ToString(CultureInfo.InvariantCulture)
         };
         if (!string.IsNullOrWhiteSpace(options.NegativePrompt)) { args.Add("--negative"); args.Add(options.NegativePrompt); }
-        if (!string.IsNullOrWhiteSpace(options.DitCheckpointPath))
-        {
-            bool isBundle = options.DitCheckpointPath.EndsWith("_bundle.safetensors", StringComparison.OrdinalIgnoreCase);
-            if (!isBundle && File.Exists(options.DitCheckpointPath))
-            {
-                try
-                {
-                    var rep = CheckpointInspector.Inspect(options.DitCheckpointPath);
-                    isBundle = rep.DetectedArchitecture == DiffusionArch.HavenBundle;
-                }
-                catch { }
-            }
-            args.Add(isBundle ? "--bundle" : "--dit-path");
-            args.Add(options.DitCheckpointPath);
-        }
+        if (!string.IsNullOrWhiteSpace(options.DitCheckpointPath)) { args.Add("--dit-path"); args.Add(options.DitCheckpointPath); }
         if (options.Resolution > 0) { args.Add("--resolution"); args.Add(options.Resolution.ToString(CultureInfo.InvariantCulture)); }
 
         int rc = await RunProcessStreamingAsync(py, args, dir, log, null, ct).ConfigureAwait(false);

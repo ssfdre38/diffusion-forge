@@ -112,7 +112,15 @@ public static class ModelPackager
             if (rep.Format != ContainerFormat.SafeTensors)
                 throw new NotSupportedException($"Expected SafeTensors component file: {filePath}");
 
-            // Preserve calibrated Clean-Room VAE scaling_factor & config metadata inside the portable bundle
+            // Preserve calibrated Clean-Room component configs & scaling_factor inside the portable bundle
+            if (prefix == "dit." && rep.Metadata.TryGetValue("haven_dit.config_json", out string? ditCfgJson))
+            {
+                meta["haven_dit.config_json"] = ditCfgJson;
+            }
+            if (prefix == "text_encoder." && rep.Metadata.TryGetValue("haven_text.config_json", out string? txtCfgJson))
+            {
+                meta["haven_text.config_json"] = txtCfgJson;
+            }
             if (prefix == "vae." && rep.Metadata.TryGetValue("haven_vae.config_json", out string? vaeCfgJson))
             {
                 meta["haven_vae.config_json"] = vaeCfgJson;

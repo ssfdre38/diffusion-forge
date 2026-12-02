@@ -29,9 +29,11 @@ public static class TestRunner
             Test("VisionShardCaptionerHavenMockAndRefusalGuard", () => TestVisionCaptionerAsync(tempRoot).GetAwaiter().GetResult());
             Test("DitBlueprintPresetsCleanRoomAndHybridMath", TestDitBlueprintPresets);
             Test("DitBlueprintSaveLoadProjectAndDecimalFormatting", () => TestProjectSaveLoadAndFormat(tempRoot));
-            Test("ScratchEmitterGeneratesCompleteCleanRoomAndHybridWorkspaces", () => TestScratchEmitter(tempRoot));
+            Test("ScratchEmitterGeneratesMinimalSinglePythonKernel", () => TestScratchEmitter(tempRoot));
             Test("FoundryRuntimeParsesStructuredTelemetryJson", TestTelemetryParser);
             Test("ModelPackagerStreamsCleanRoomBundleAndNativeGguf", () => TestModelPackager(tempRoot));
+            Test("NativeCleanRoomTokenizerAndBclPngWriter", () => TestNativeTokenizerAndPng(tempRoot));
+            Test("NativeImageGeneratorEndToEndCleanRoomAndPortableBundle", () => TestNativeImageGeneratorEndToEnd(tempRoot));
         }
         finally
         {
@@ -270,24 +272,32 @@ public static class TestRunner
             DitBlueprint.CreatePreset(DitPreset.Micro, FoundryMode.CleanRoomScratch, ComputeTarget.LocalGpuOrCpu, "my_micro"),
             Path.Combine(root, "clean_micro"));
 
-        string[] expectedFiles = ["project.json", "dit_config.json", "requirements.txt", "model_vae.py", "train_vae_scratch.py", "model_text.py", "model_dit.py", "precache_latents.py", "train_dit_scratch.py", "generate.py", "run_scratch.ps1", "run_scratch.sh"];
+        string[] expectedFiles = ["project.json", "dit_config.json", "requirements.txt", "train_kernel.py", "README_MODEL.md"];
         foreach (string f in expectedFiles)
         {
             Assert(File.Exists(Path.Combine(cleanBundle.OutputDirectory, f)), $"Missing generated file {f}");
         }
+
+        // Enforce Minimal-Python Architecture: strictly ONE Python file emitted!
+        int pyCount = cleanBundle.Files.Keys.Count(k => k.EndsWith(".py", StringComparison.OrdinalIgnoreCase));
+        Assert(pyCount == 1 && cleanBundle.Files.ContainsKey("train_kernel.py"), $"Expected strictly 1 minimal Python file (train_kernel.py), got {pyCount}");
         Assert(!cleanBundle.Files["requirements.txt"].Contains("diffusers"), "Clean-Room requirements.txt must NOT require diffusers");
-        Assert(cleanBundle.Files["model_vae.py"].Contains("class CleanRoomVAE"), "Missing CleanRoomVAE");
-        Assert(cleanBundle.Files["model_text.py"].Contains("class CleanRoomTokenizer") && cleanBundle.Files["model_text.py"].Contains("class CleanRoomTextEncoder"), "Missing CleanRoom text stack");
-        Assert(cleanBundle.Files["train_dit_scratch.py"].Contains("@@FORGE_JSON") && cleanBundle.Files["train_dit_scratch.py"].Contains("save_sample_grid"), "Missing live telemetry or RGB sample previews");
-        Assert(cleanBundle.Files["train_dit_scratch.py"].Contains("param_dtype = torch.bfloat16 if is_tpu else torch.float32"), "CUDA master weights must stay FP32 for AdamW under autocast");
-        Assert(cleanBundle.Files["train_dit_scratch.py"].Contains("all_clean_items"), "Tokenizer must be trained across all captions before multi-chip sharding");
-        Assert(cleanBundle.Files["generate.py"].Contains("sample_rectified_flow") && cleanBundle.Files["generate.py"].Contains("exclude=\"_text_ema.safetensors\"") && cleanBundle.Files["generate.py"].Contains("--bundle"),
-            "generate.py must exclude _text_ema checkpoints and support --bundle");
+
+        string kernel = cleanBundle.Files["train_kernel.py"];
+        Assert(kernel.Contains("SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-DiffusionForge-Commercial"), "Missing SPDX license header in train_kernel.py");
+        Assert(kernel.Contains("class CleanRoomVAE"), "Missing CleanRoomVAE in train_kernel.py");
+        Assert(kernel.Contains("class CleanRoomTokenizer") && kernel.Contains("class CleanRoomTextEncoder"), "Missing CleanRoom text stack in train_kernel.py");
+        Assert(kernel.Contains("class HavenDiT"), "Missing HavenDiT in train_kernel.py");
+        Assert(kernel.Contains("@@FORGE_JSON") && kernel.Contains("def save_grid("), "Missing live telemetry or RGB sample previews");
+        Assert(kernel.Contains("param_dtype = torch.bfloat16 if is_tpu else torch.float32"), "CUDA master weights must stay FP32 for AdamW under autocast");
+        Assert(kernel.Contains("all_clean_items"), "Tokenizer must be trained across all captions before multi-chip sharding");
+        Assert(kernel.Contains("sample_rectified_flow") && kernel.Contains("not p.name.endswith(\"_text_ema.safetensors\")"), "Missing Rectified Flow sampler or _text_ema exclusion");
 
         var tpuBundle = ScratchDitEmitter.Emit(
             DitBlueprint.CreatePreset(DitPreset.Base, FoundryMode.HybridOpenLatent, ComputeTarget.CloudTpuXla, "my_tpu"),
             Path.Combine(root, "hybrid_tpu"));
         Assert(tpuBundle.Files.ContainsKey("provision_tpu.sh") && tpuBundle.Files.ContainsKey("run_tpu_scratch.sh"), "Missing TPU launch scripts");
+        Assert(tpuBundle.Files.Keys.Count(k => k.EndsWith(".py", StringComparison.OrdinalIgnoreCase)) == 1, "TPU workspace must also emit only 1 Python file");
         Assert(tpuBundle.Files["requirements.txt"].Contains("diffusers"), "Hybrid requirements.txt should include diffusers");
     }
 
@@ -360,9 +370,272 @@ public static class TestRunner
         Assert(ggufRep.Tensors.Single(t => t.Name == "text_encoder.token_emb.weight").Dtype == "F16", "Text token_emb must stay F16 in GGUF");
     }
 
-    private static void WriteSyntheticSafeTensors(string path, Dictionary<string, (string Dtype, long[] Shape, float[] Values)> tensors)
+    private static void TestNativeTokenizerAndPng(string root)
+    {
+        var tok = CleanRoomTokenizer.TrainFromCaptions(
+            ["a glowing neon forge, crisp detail!", "glowing neon workshop with cyan light", "forge steel and neon sparks"],
+            vocabSize: 128);
+
+        string tokPath = Path.Combine(root, "native_tokenizer.json");
+        tok.Save(tokPath);
+        var loaded = CleanRoomTokenizer.Load(tokPath);
+
+        Assert(loaded.Vocab.Count == tok.Vocab.Count, "Reloaded tokenizer vocab count mismatch");
+        Assert(loaded.Vocab.ContainsKey("glowing") && loaded.Vocab.ContainsKey("neon"), "Expected high-frequency words in vocab");
+
+        var (ids, mask) = loaded.Encode("glowing xyz99!", 16);
+        Assert(ids.Length == 16 && mask.Length == 16, "Encoded sequence must match maxLen");
+        Assert(ids[0] == CleanRoomTokenizer.BosId && mask[0], "First token must be <bos>");
+        Assert(ids[1] == loaded.Vocab["glowing"], "Known word must map directly to vocab ID");
+        Assert(mask.Count(m => m) >= 5 && !mask[^1] && ids[^1] == CleanRoomTokenizer.PadId, "Expected @@char fallback + trailing <pad>");
+
+        // Write a real 32x32 24-bit RGB PNG using pure-BCL NativePngWriter and verify via binary header/EOF prober
+        byte[] rgb = new byte[32 * 32 * 3];
+        for (int y = 0; y < 32; y++)
+            for (int x = 0; x < 32; x++)
+            {
+                int i = (y * 32 + x) * 3;
+                rgb[i + 0] = (byte)(x * 8);
+                rgb[i + 1] = (byte)(y * 8);
+                rgb[i + 2] = 180;
+            }
+        string pngPath = Path.Combine(root, "native_bcl_test.png");
+        NativePngWriter.WriteRgbPng(pngPath, 32, 32, rgb);
+
+        var probe = DatasetFoundry.ProbeImageFile(pngPath);
+        Assert(probe.IsStaticImage && probe.Format == FoundryMediaFormat.Png && probe.Width == 32 && probe.Height == 32,
+            $"NativePngWriter produced invalid PNG: fmt={probe.Format}, {probe.Width}x{probe.Height}, reason={probe.ErrorReason}");
+    }
+
+    private static void TestNativeImageGeneratorEndToEnd(string root)
+    {
+        string projDir = Path.Combine(root, "native_gen_proj");
+        string outDir = Path.Combine(projDir, "out");
+        Directory.CreateDirectory(outDir);
+
+        const int latC = 4, patch = 2, hDim = 32, depth = 2, heads = 4, swiglu = 64;
+        const int txtDim = 32, txtDepth = 1, txtHeads = 4, maxTok = 12;
+        const int vaeBc = 8, vaeDs = 4;
+
+        var profile = DitBlueprint.CreatePreset(DitPreset.Micro, FoundryMode.CleanRoomScratch, ComputeTarget.LocalGpuOrCpu, "tiny_native");
+        ScratchDitEmitter.Emit(profile, projDir);
+
+        // Build deterministic CleanRoomTokenizer
+        var tok = CleanRoomTokenizer.TrainFromCaptions(["cobalt mountain sunrise", "silver forest lake"], vocabSize: 64);
+        tok.Save(Path.Combine(outDir, "tokenizer.json"));
+        int vocabSize = tok.Vocab.Count;
+
+        var rng = new Random(1337);
+        float[] RandW(int n, float scale = 0.08f)
+        {
+            float[] a = new float[n];
+            for (int i = 0; i < n; i++) a[i] = (float)((rng.NextDouble() * 2.0 - 1.0) * scale);
+            return a;
+        }
+        float[] Ones(int n) => Enumerable.Repeat(1.0f, n).ToArray();
+        float[] Zeros(int n) => new float[n];
+
+        // 1. CleanRoomTextEncoder weights
+        var textTensors = new Dictionary<string, (string, long[], float[])>
+        {
+            ["token_emb.weight"] = ("F32", [vocabSize, txtDim], RandW(vocabSize * txtDim)),
+            ["pos_emb"] = ("F32", [1, maxTok, txtDim], RandW(maxTok * txtDim)),
+            ["encoder.layers.0.norm1.weight"] = ("F32", [txtDim], Ones(txtDim)),
+            ["encoder.layers.0.norm1.bias"] = ("F32", [txtDim], Zeros(txtDim)),
+            ["encoder.layers.0.self_attn.in_proj_weight"] = ("F32", [3 * txtDim, txtDim], RandW(3 * txtDim * txtDim)),
+            ["encoder.layers.0.self_attn.in_proj_bias"] = ("F32", [3 * txtDim], Zeros(3 * txtDim)),
+            ["encoder.layers.0.self_attn.out_proj.weight"] = ("F32", [txtDim, txtDim], RandW(txtDim * txtDim)),
+            ["encoder.layers.0.self_attn.out_proj.bias"] = ("F32", [txtDim], Zeros(txtDim)),
+            ["encoder.layers.0.norm2.weight"] = ("F32", [txtDim], Ones(txtDim)),
+            ["encoder.layers.0.norm2.bias"] = ("F32", [txtDim], Zeros(txtDim)),
+            ["encoder.layers.0.linear1.weight"] = ("F32", [4 * txtDim, txtDim], RandW(4 * txtDim * txtDim)),
+            ["encoder.layers.0.linear1.bias"] = ("F32", [4 * txtDim], Zeros(4 * txtDim)),
+            ["encoder.layers.0.linear2.weight"] = ("F32", [txtDim, 4 * txtDim], RandW(txtDim * 4 * txtDim)),
+            ["encoder.layers.0.linear2.bias"] = ("F32", [txtDim], Zeros(txtDim)),
+            ["final_norm.weight"] = ("F32", [txtDim], Ones(txtDim)),
+            ["final_norm.bias"] = ("F32", [txtDim], Zeros(txtDim))
+        };
+        string textCfgJson = JsonSerializer.Serialize(new { vocab_size = vocabSize, hidden_dim = txtDim, depth = txtDepth, num_heads = txtHeads, max_tokens = maxTok });
+        WriteSyntheticSafeTensors(Path.Combine(outDir, "tiny_native_text_ema.safetensors"), textTensors, new() { ["haven_text.config_json"] = textCfgJson });
+
+        // 2. HavenDiT weights
+        int patchDim = latC * patch * patch;
+        int hd = hDim / heads;
+        var ditTensors = new Dictionary<string, (string, long[], float[])>
+        {
+            ["patch_embed.weight"] = ("F32", [hDim, patchDim], RandW(hDim * patchDim)),
+            ["patch_embed.bias"] = ("F32", [hDim], Zeros(hDim)),
+            ["t_embedder.mlp.0.weight"] = ("F32", [hDim, 256], RandW(hDim * 256)),
+            ["t_embedder.mlp.0.bias"] = ("F32", [hDim], Zeros(hDim)),
+            ["t_embedder.mlp.2.weight"] = ("F32", [hDim, hDim], RandW(hDim * hDim)),
+            ["t_embedder.mlp.2.bias"] = ("F32", [hDim], Zeros(hDim)),
+            ["text_proj.weight"] = ("F32", [hDim, txtDim], RandW(hDim * txtDim)),
+            ["text_proj.bias"] = ("F32", [hDim], Zeros(hDim)),
+            ["final_layer.adaLN_modulation.1.weight"] = ("F32", [2 * hDim, hDim], RandW(2 * hDim * hDim)),
+            ["final_layer.adaLN_modulation.1.bias"] = ("F32", [2 * hDim], Zeros(2 * hDim)),
+            ["final_layer.linear.weight"] = ("F32", [patchDim, hDim], RandW(patchDim * hDim)),
+            ["final_layer.linear.bias"] = ("F32", [patchDim], Zeros(patchDim))
+        };
+        for (int l = 0; l < depth; l++)
+        {
+            string p = $"blocks.{l}";
+            ditTensors[$"{p}.adaLN_modulation.1.weight"] = ("F32", [6 * hDim, hDim], RandW(6 * hDim * hDim));
+            ditTensors[$"{p}.adaLN_modulation.1.bias"] = ("F32", [6 * hDim], Zeros(6 * hDim));
+            foreach (string proj in new[] { "q_proj", "k_proj", "v_proj", "o_proj" })
+            {
+                ditTensors[$"{p}.self_attn.{proj}.weight"] = ("F32", [hDim, hDim], RandW(hDim * hDim));
+                ditTensors[$"{p}.cross_attn.{proj}.weight"] = ("F32", [hDim, hDim], RandW(hDim * hDim));
+            }
+            ditTensors[$"{p}.self_attn.q_norm.weight"] = ("F32", [hd], Ones(hd));
+            ditTensors[$"{p}.self_attn.k_norm.weight"] = ("F32", [hd], Ones(hd));
+            ditTensors[$"{p}.cross_attn.q_norm.weight"] = ("F32", [hd], Ones(hd));
+            ditTensors[$"{p}.cross_attn.k_norm.weight"] = ("F32", [hd], Ones(hd));
+            ditTensors[$"{p}.ffn.w_gate.weight"] = ("F32", [swiglu, hDim], RandW(swiglu * hDim));
+            ditTensors[$"{p}.ffn.w_up.weight"] = ("F32", [swiglu, hDim], RandW(swiglu * hDim));
+            ditTensors[$"{p}.ffn.w_down.weight"] = ("F32", [hDim, swiglu], RandW(hDim * swiglu));
+        }
+        string ditCfgJson = JsonSerializer.Serialize(new
+        {
+            latent_channels = latC, patch_size = patch, hidden_dim = hDim, depth, num_heads = heads,
+            swiglu_hidden_dim = swiglu, text_dim = txtDim, max_text_tokens = maxTok, rope_theta = 10000.0
+        });
+        WriteSyntheticSafeTensors(Path.Combine(outDir, "tiny_native_stage1_ema.safetensors"), ditTensors, new() { ["haven_dit.config_json"] = ditCfgJson });
+
+        // 3. CleanRoomVAE decoder weights (downsample_factor=4 => revMults=[4,2,1], bc=8 => 32->16->8->3)
+        var vaeTensors = new Dictionary<string, (string, long[], float[])>();
+        void AddResBlock(int idx, int inCh, int outCh)
+        {
+            string p = $"decoder.{idx}";
+            vaeTensors[$"{p}.norm1.weight"] = ("F32", [inCh], Ones(inCh));
+            vaeTensors[$"{p}.norm1.bias"] = ("F32", [inCh], Zeros(inCh));
+            vaeTensors[$"{p}.conv1.weight"] = ("F32", [outCh, inCh, 3, 3], RandW(outCh * inCh * 9));
+            vaeTensors[$"{p}.conv1.bias"] = ("F32", [outCh], Zeros(outCh));
+            vaeTensors[$"{p}.norm2.weight"] = ("F32", [outCh], Ones(outCh));
+            vaeTensors[$"{p}.norm2.bias"] = ("F32", [outCh], Zeros(outCh));
+            vaeTensors[$"{p}.conv2.weight"] = ("F32", [outCh, outCh, 3, 3], RandW(outCh * outCh * 9));
+            vaeTensors[$"{p}.conv2.bias"] = ("F32", [outCh], Zeros(outCh));
+            if (inCh != outCh)
+            {
+                vaeTensors[$"{p}.skip.weight"] = ("F32", [outCh, inCh, 1, 1], RandW(outCh * inCh));
+                vaeTensors[$"{p}.skip.bias"] = ("F32", [outCh], Zeros(outCh));
+            }
+        }
+        int midCh = vaeBc * 4;
+        vaeTensors["post_quant_conv.weight"] = ("F32", [midCh, latC, 1, 1], RandW(midCh * latC));
+        vaeTensors["post_quant_conv.bias"] = ("F32", [midCh], Zeros(midCh));
+        AddResBlock(0, midCh, midCh);
+        vaeTensors["decoder.1.norm.weight"] = ("F32", [midCh], Ones(midCh));
+        vaeTensors["decoder.1.norm.bias"] = ("F32", [midCh], Zeros(midCh));
+        vaeTensors["decoder.1.qkv.weight"] = ("F32", [3 * midCh, midCh, 1, 1], RandW(3 * midCh * midCh));
+        vaeTensors["decoder.1.qkv.bias"] = ("F32", [3 * midCh], Zeros(3 * midCh));
+        vaeTensors["decoder.1.proj.weight"] = ("F32", [midCh, midCh, 1, 1], RandW(midCh * midCh));
+        vaeTensors["decoder.1.proj.bias"] = ("F32", [midCh], Zeros(midCh));
+        AddResBlock(2, midCh, midCh);
+        AddResBlock(3, 32, 32);
+        AddResBlock(4, 32, 32);
+        // decoder.5 is Upsample
+        vaeTensors["decoder.6.weight"] = ("F32", [32, 32, 3, 3], RandW(32 * 32 * 9));
+        vaeTensors["decoder.6.bias"] = ("F32", [32], Zeros(32));
+        AddResBlock(7, 32, 16);
+        AddResBlock(8, 16, 16);
+        // decoder.9 is Upsample
+        vaeTensors["decoder.10.weight"] = ("F32", [16, 16, 3, 3], RandW(16 * 16 * 9));
+        vaeTensors["decoder.10.bias"] = ("F32", [16], Zeros(16));
+        AddResBlock(11, 16, 8);
+        AddResBlock(12, 8, 8);
+        vaeTensors["decoder.13.weight"] = ("F32", [8], Ones(8));
+        vaeTensors["decoder.13.bias"] = ("F32", [8], Zeros(8));
+        // decoder.14 is SiLU
+        vaeTensors["decoder.15.weight"] = ("F32", [3, 8, 3, 3], RandW(3 * 8 * 9));
+        vaeTensors["decoder.15.bias"] = ("F32", [3], Zeros(3));
+        string vaeCfgJson = JsonSerializer.Serialize(new { latent_channels = latC, base_channels = vaeBc, downsample_factor = vaeDs, scaling_factor = 0.5 });
+        WriteSyntheticSafeTensors(Path.Combine(outDir, "tiny_native_vae.safetensors"), vaeTensors, new() { ["haven_vae.config_json"] = vaeCfgJson });
+
+        // Run 100% Native C# generation (ZERO Python!) via FoundryRuntime.RunGenerateAsync
+        string pngA = Path.Combine(outDir, "gen_a.png");
+        string pngB = Path.Combine(outDir, "gen_b.png");
+        string pngDiff = Path.Combine(outDir, "gen_diff.png");
+
+        string outA = FoundryRuntime.RunGenerateAsync(new GenerateImageOptions
+        {
+            ProjectDirectory = projDir,
+            Prompt = "cobalt mountain sunrise",
+            NegativePrompt = "blurry",
+            OutputImagePath = pngA,
+            Steps = 3,
+            CfgScale = 3.0,
+            Resolution = 32,
+            Seed = 42
+        }).GetAwaiter().GetResult();
+
+        string outB = FoundryRuntime.RunGenerateAsync(new GenerateImageOptions
+        {
+            ProjectDirectory = projDir,
+            Prompt = "cobalt mountain sunrise",
+            NegativePrompt = "blurry",
+            OutputImagePath = pngB,
+            Steps = 3,
+            CfgScale = 3.0,
+            Resolution = 32,
+            Seed = 42
+        }).GetAwaiter().GetResult();
+
+        string outDiff = FoundryRuntime.RunGenerateAsync(new GenerateImageOptions
+        {
+            ProjectDirectory = projDir,
+            Prompt = "silver forest lake",
+            OutputImagePath = pngDiff,
+            Steps = 3,
+            CfgScale = 3.0,
+            Resolution = 32,
+            Seed = 99
+        }).GetAwaiter().GetResult();
+
+        var probeA = DatasetFoundry.ProbeImageFile(outA);
+        Assert(probeA.IsStaticImage && probeA.Format == FoundryMediaFormat.Png && probeA.Width == 32 && probeA.Height == 32,
+            $"Native C# generator output invalid: {probeA.Format} {probeA.Width}x{probeA.Height} ({probeA.ErrorReason})");
+        Assert(File.ReadAllBytes(outA).SequenceEqual(File.ReadAllBytes(outB)), "Same seed + prompt must produce bit-identical PNG bytes");
+        Assert(!File.ReadAllBytes(outA).SequenceEqual(File.ReadAllBytes(outDiff)), "Different seed + prompt must produce different PNG bytes");
+
+        // Package into single portable HavenBundle .safetensors, copy to an ISOLATED folder (no project.json!), and generate with ZERO Python!
+        string bundlePath = Path.Combine(outDir, "tiny_native_bundle.safetensors");
+        ModelPackager.PackageProject(new ModelPackageOptions
+        {
+            ProjectDirectory = projDir,
+            OutputSafeTensorsPath = bundlePath,
+            BackbonePrecision = ScalarPrecision.Bf16,
+            KeepVaeAndTextFp32 = true
+        });
+
+        string isolatedDir = Path.Combine(root, "isolated_portable_machine");
+        Directory.CreateDirectory(isolatedDir);
+        string portableBundle = Path.Combine(isolatedDir, "tiny_native_bundle.safetensors");
+        File.Copy(bundlePath, portableBundle);
+
+        string pngPortable = Path.Combine(isolatedDir, "portable_out.png");
+        string outPortable = FoundryRuntime.RunGenerateAsync(new GenerateImageOptions
+        {
+            ProjectDirectory = portableBundle,
+            Prompt = "cobalt mountain sunrise",
+            OutputImagePath = pngPortable,
+            Steps = 2,
+            CfgScale = 2.0,
+            Resolution = 32,
+            Seed = 7
+        }).GetAwaiter().GetResult();
+
+        var probeP = DatasetFoundry.ProbeImageFile(outPortable);
+        Assert(probeP.IsStaticImage && probeP.Format == FoundryMediaFormat.Png && probeP.Width == 32 && probeP.Height == 32,
+            $"Standalone portable HavenBundle native generation failed: {probeP.Format} {probeP.Width}x{probeP.Height}");
+    }
+
+    private static void WriteSyntheticSafeTensors(
+        string path,
+        Dictionary<string, (string Dtype, long[] Shape, float[] Values)> tensors,
+        Dictionary<string, string>? metadata = null)
     {
         var hdr = new Dictionary<string, object>();
+        if (metadata is not null && metadata.Count > 0) hdr["__metadata__"] = metadata;
         var rawChunks = new List<byte[]>();
         ulong offset = 0;
 
