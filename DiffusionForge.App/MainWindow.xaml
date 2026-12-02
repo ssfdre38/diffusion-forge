@@ -691,7 +691,7 @@
             </Grid.RowDefinitions>
 
             <!-- TITLEBAR -->
-            <Border Grid.Row="0" Background="#111622" BorderBrush="#262C3A" BorderThickness="0,0,0,1" CornerRadius="8,8,0,0" MouseLeftButtonDown="TitleBar_MouseDown">
+            <Border x:Name="TitleBarBorder" Grid.Row="0" Background="#111622" BorderBrush="#262C3A" BorderThickness="0,0,0,1" CornerRadius="8,8,0,0" MouseLeftButtonDown="TitleBar_MouseDown">
                 <Grid>
                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="16,0">
                         <TextBlock Text="&#x2B21;" Foreground="#06B6D4" FontSize="19" VerticalAlignment="Center" Margin="0,0,8,0"/>
@@ -720,7 +720,7 @@
                             </Button.Template>
                         </Button>
                         <Button Content="&#x2014;" FontSize="12" Style="{StaticResource TitleBarBtn}" Click="Minimize_Click" ToolTip="Minimize"/>
-                        <Button Content="&#x25A1;" FontSize="13" Style="{StaticResource TitleBarBtn}" Click="Maximize_Click" ToolTip="Maximize / Restore"/>
+                        <Button x:Name="MaximizeBtn" Content="&#x25A1;" FontSize="13" Style="{StaticResource TitleBarBtn}" Click="Maximize_Click" ToolTip="Maximize"/>
                         <Button Content="&#x2715;" FontSize="12" Style="{StaticResource TitleBarCloseBtn}" Click="Close_Click" ToolTip="Close"/>
                     </StackPanel>
                 </Grid>
@@ -1367,7 +1367,7 @@
             </Grid>
 
             <!-- STATUSBAR -->
-            <Border Grid.Row="2" Background="#0E121B" BorderBrush="#262C3A" BorderThickness="0,1,0,0" CornerRadius="0,0,8,8" Padding="14,0">
+            <Border x:Name="StatusBarBorder" Grid.Row="2" Background="#0E121B" BorderBrush="#262C3A" BorderThickness="0,1,0,0" CornerRadius="0,0,8,8" Padding="14,0">
                 <DockPanel>
                     <TextBlock DockPanel.Dock="Right" Text="Diffusion Forge v0.1.0 • AGPLv3 / Commercial" FontSize="10.5" Foreground="#475569" VerticalAlignment="Center"/>
                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">

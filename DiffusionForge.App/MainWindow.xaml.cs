@@ -5,10 +5,12 @@ using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Shapes;
@@ -49,6 +51,82 @@ public partial class MainWindow : Window
         RefreshCheckpointsList();
     }
 
+    private const int WmGetMinMaxInfo = 0x0024;
+    private const uint MonitorDefaultToNearest = 0x00000002;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativePoint { public int X; public int Y; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeRect { public int Left, Top, Right, Bottom; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MinMaxInfo
+    {
+        public NativePoint PtReserved;
+        public NativePoint PtMaxSize;
+        public NativePoint PtMaxPosition;
+        public NativePoint PtMinTrackSize;
+        public NativePoint PtMaxTrackSize;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)]
+    private struct MonitorInfo
+    {
+        public int CbSize;
+        public NativeRect RcMonitor;
+        public NativeRect RcWork;
+        public uint DwFlags;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
+
+    [DllImport("user32.dll", CharSet = CharSet.Auto)]
+    private static extern bool GetMonitorInfo(IntPtr hMonitor, ref MonitorInfo lpmi);
+
+    protected override void OnSourceInitialized(EventArgs e)
+    {
+        base.OnSourceInitialized(e);
+        if (PresentationSource.FromVisual(this) is HwndSource source)
+        {
+            source.AddHook(WndProc);
+        }
+    }
+
+    private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+    {
+        if (msg == WmGetMinMaxInfo)
+        {
+            ClampMaximizedBoundsToWorkArea(hwnd, lParam);
+            handled = true;
+        }
+        return IntPtr.Zero;
+    }
+
+    private void ClampMaximizedBoundsToWorkArea(IntPtr hwnd, IntPtr lParam)
+    {
+        var mmi = Marshal.PtrToStructure<MinMaxInfo>(lParam);
+        IntPtr monitor = MonitorFromWindow(hwnd, MonitorDefaultToNearest);
+        if (monitor != IntPtr.Zero)
+        {
+            var mi = new MonitorInfo { CbSize = Marshal.SizeOf<MonitorInfo>() };
+            if (GetMonitorInfo(monitor, ref mi))
+            {
+                mmi.PtMaxPosition.X = Math.Abs(mi.RcWork.Left - mi.RcMonitor.Left);
+                mmi.PtMaxPosition.Y = Math.Abs(mi.RcWork.Top - mi.RcMonitor.Top);
+                mmi.PtMaxSize.X = Math.Abs(mi.RcWork.Right - mi.RcWork.Left);
+                mmi.PtMaxSize.Y = Math.Abs(mi.RcWork.Bottom - mi.RcWork.Top);
+            }
+        }
+
+        var dpi = VisualTreeHelper.GetDpi(this);
+        if (MinWidth > 0) mmi.PtMinTrackSize.X = (int)Math.Round(MinWidth * dpi.DpiScaleX);
+        if (MinHeight > 0) mmi.PtMinTrackSize.Y = (int)Math.Round(MinHeight * dpi.DpiScaleY);
+
+        Marshal.StructureToPtr(mmi, lParam, fDeleteOld: true);
+    }
+
     private async void Window_Loaded(object sender, RoutedEventArgs e)
     {
         await ProbeEnvQuietAsync();
@@ -59,7 +137,7 @@ public partial class MainWindow : Window
         if (e.ChangedButton == MouseButton.Left)
         {
             if (e.ClickCount == 2) ToggleMaximize();
-            else DragMove();
+            else if (WindowState != WindowState.Maximized) DragMove();
         }
     }
 
@@ -77,7 +155,13 @@ public partial class MainWindow : Window
 
     private void Window_StateChanged(object? sender, EventArgs e)
     {
-        RootFrameBorder.CornerRadius = WindowState == WindowState.Maximized ? new CornerRadius(0) : new CornerRadius(8);
+        bool isMax = WindowState == WindowState.Maximized;
+        RootFrameBorder.CornerRadius = isMax ? new CornerRadius(0) : new CornerRadius(8);
+        RootFrameBorder.BorderThickness = isMax ? new Thickness(0) : new Thickness(1);
+        TitleBarBorder.CornerRadius = isMax ? new CornerRadius(0) : new CornerRadius(8, 8, 0, 0);
+        StatusBarBorder.CornerRadius = isMax ? new CornerRadius(0) : new CornerRadius(0, 0, 8, 8);
+        MaximizeBtn.Content = isMax ? "\u2750" : "\u25A1";
+        MaximizeBtn.ToolTip = isMax ? "Restore Down" : "Maximize";
     }
 
     private void SetStatus(string text, string hexColor = "#10B981")
