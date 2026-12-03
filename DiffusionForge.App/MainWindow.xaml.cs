@@ -128,7 +128,7 @@ public partial class MainWindow : Window
 
     private async void Window_Loaded(object sender, RoutedEventArgs e)
     {
-        await ProbeEnvQuietAsync();
+        await Task.WhenAll(ProbeEnvQuietAsync(), AutoDetectVisionQuietAsync());
     }
 
     private void TitleBar_MouseDown(object sender, MouseButtonEventArgs e)
@@ -720,25 +720,121 @@ public partial class MainWindow : Window
 
     private VisionCaptionOptions BuildCaptionOptions() => new()
     {
-        EndpointUrl = string.IsNullOrWhiteSpace(CaptionEndpointBox.Text) ? "http://127.0.0.1:11436" : CaptionEndpointBox.Text.Trim(),
-        ModelName = string.IsNullOrWhiteSpace(CaptionModelBox.Text) ? "auto" : CaptionModelBox.Text.Trim(),
+        EndpointUrl = string.IsNullOrWhiteSpace(CaptionEndpointBox.Text) ? "http://127.0.0.1:11434" : CaptionEndpointBox.Text.Trim(),
+        ModelName = CaptionModelBox.SelectedItem is string m && !string.IsNullOrWhiteSpace(m) ? m.Trim() : "auto",
         Style = CaptionStyleBox.SelectedIndex == 1 ? FoundryCaptionStyle.ShortTags : FoundryCaptionStyle.DenseProse
     };
 
-    private async void ProbeVision_Click(object sender, RoutedEventArgs e)
+    private void CaptionBackend_Changed(object sender, SelectionChangedEventArgs e)
+    {
+        if (!_isLoaded) return;
+        string? url = CaptionBackendBox.SelectedIndex switch
+        {
+            0 => "http://127.0.0.1:11434",
+            1 => "http://127.0.0.1:11436",
+            2 => "http://127.0.0.1:8080",
+            3 => "http://127.0.0.1:1234",
+            _ => null
+        };
+        if (url is not null)
+        {
+            CaptionEndpointBox.Text = url;
+            _ = ProbeVisionEndpointAsync(url, logToBox: false);
+        }
+    }
+
+    private async void AutoDetectVision_Click(object sender, RoutedEventArgs e) =>
+        await AutoDetectVisionQuietAsync(logToBox: true);
+
+    private async Task AutoDetectVisionQuietAsync(bool logToBox = false)
     {
         try
         {
-            var (vision, models) = await VisionShardCaptioner.DiscoverVisionModelsAsync(CaptionEndpointBox.Text.Trim());
-            if (models.Count > 0 && CaptionModelBox.Text.Trim().Equals("auto", StringComparison.OrdinalIgnoreCase))
-                CaptionModelBox.Text = models[0];
-            ImagesLogBox.Text = $"Vision Server: {CaptionEndpointBox.Text.Trim()} | /health vision={vision}\nModels:\n" +
-                                (models.Count == 0 ? "  (none found — or click 'Auto-Caption From Filenames')" : string.Join("\n", models.Select(m => $"  - {m}")));
+            var detected = await VisionShardCaptioner.AutoDetectEndpointAsync();
+            if (detected is null)
+            {
+                VisionStatusBadge.Text = "No local Vision server found (start Ollama or Haven)";
+                VisionStatusBadge.Foreground = new SolidColorBrush(Color.FromRgb(245, 158, 11));
+                PopulateVisionModels(Array.Empty<string>());
+                if (logToBox)
+                    ImagesLogBox.Text = "No local Vision LLM detected on :11436 (Haven), :11434 (Ollama), or :8080 (llama-server).\nStart Ollama / Haven or click 'Auto-Caption Filenames (Zero Server)'.";
+                return;
+            }
+
+            CaptionEndpointBox.Text = detected.EndpointUrl;
+            CaptionBackendBox.SelectedIndex = detected.EndpointUrl switch
+            {
+                "http://127.0.0.1:11434" => 0,
+                "http://127.0.0.1:11436" => 1,
+                "http://127.0.0.1:8080" => 2,
+                "http://127.0.0.1:1234" => 3,
+                _ => 4
+            };
+            PopulateVisionModels(detected.Models);
+            VisionStatusBadge.Text = $"{detected.ProviderName} live ({detected.Models.Count} models)";
+            VisionStatusBadge.Foreground = new SolidColorBrush(Color.FromRgb(52, 211, 153));
+
+            if (logToBox)
+            {
+                ImagesLogBox.Text = $"Auto-Detected Vision Server: {detected.ProviderName} ({detected.EndpointUrl}) | {detected.Models.Count} models\nTop Models (vision-ranked first):\n" +
+                                    string.Join("\n", detected.Models.Take(20).Select(m => $"  - {m}"));
+            }
         }
         catch (Exception ex)
         {
-            ImagesLogBox.Text = $"Probe error: {ex.Message}";
+            if (logToBox) ImagesLogBox.Text = $"Auto-detect error: {ex.Message}";
         }
+    }
+
+    private async void ProbeVision_Click(object sender, RoutedEventArgs e) =>
+        await ProbeVisionEndpointAsync(CaptionEndpointBox.Text.Trim(), logToBox: true);
+
+    private async Task ProbeVisionEndpointAsync(string url, bool logToBox)
+    {
+        try
+        {
+            var (vision, models) = await VisionShardCaptioner.DiscoverVisionModelsAsync(url);
+            PopulateVisionModels(models);
+            if (models.Count > 0 || vision)
+            {
+                VisionStatusBadge.Text = $"Connected ({models.Count} models)";
+                VisionStatusBadge.Foreground = new SolidColorBrush(Color.FromRgb(52, 211, 153));
+            }
+            else
+            {
+                VisionStatusBadge.Text = $"No response from {url}";
+                VisionStatusBadge.Foreground = new SolidColorBrush(Color.FromRgb(245, 158, 11));
+            }
+
+            if (logToBox)
+            {
+                ImagesLogBox.Text = $"Vision Server: {url} | /health vision={vision} | found={models.Count}\nModels (vision-ranked first):\n" +
+                                    (models.Count == 0
+                                        ? "  (none found — switch Backend to Ollama :11434, or click 'Auto-Caption Filenames')"
+                                        : string.Join("\n", models.Take(30).Select(m => $"  - {m}")));
+            }
+        }
+        catch (Exception ex)
+        {
+            VisionStatusBadge.Text = "Probe failed";
+            VisionStatusBadge.Foreground = new SolidColorBrush(Color.FromRgb(239, 68, 68));
+            if (logToBox) ImagesLogBox.Text = $"Probe error: {ex.Message}";
+        }
+    }
+
+    private void PopulateVisionModels(IReadOnlyList<string> models)
+    {
+        var items = new List<string>();
+        if (models.Count > 0)
+        {
+            items.AddRange(models);
+        }
+        else
+        {
+            items.Add("auto");
+        }
+        CaptionModelBox.ItemsSource = items;
+        CaptionModelBox.SelectedIndex = 0;
     }
 
     private async void TestCaptionImage_Click(object sender, RoutedEventArgs e)

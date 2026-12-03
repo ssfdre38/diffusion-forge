@@ -1066,19 +1066,39 @@
                         <!-- Captioning Bar -->
                         <Border Grid.Row="2" Background="#141923" BorderBrush="#262C3A" BorderThickness="1" CornerRadius="8" Padding="14" Margin="0,0,0,10">
                             <StackPanel>
-                                <TextBlock Text="STEP 2B — CAPTION TRAINING IMAGES (INSTANT FILENAME LABELS OR LOCAL VISION LLM)" FontSize="11" FontWeight="Bold" Foreground="#10B981" Margin="0,0,0,8"/>
+                                <DockPanel Margin="0,0,0,8">
+                                    <TextBlock Text="STEP 2B — CAPTION TRAINING IMAGES (INSTANT FILENAME LABELS OR LOCAL VISION LLM)" FontSize="11" FontWeight="Bold" Foreground="#10B981" VerticalAlignment="Center"/>
+                                    <TextBlock x:Name="VisionStatusBadge" DockPanel.Dock="Right" Text="Checking Ollama / Haven..." FontSize="11" Foreground="#94A3B8" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                                </DockPanel>
+
+                                <!-- Row 1: Vision Backend Selector + Endpoint URL + Auto-Detect / Probe -->
+                                <WrapPanel Margin="0,0,0,8">
+                                    <TextBlock Text="Backend:" VerticalAlignment="Center" Foreground="#94A3B8" Margin="0,0,6,0"/>
+                                    <ComboBox x:Name="CaptionBackendBox" Width="210" SelectedIndex="0" Margin="0,0,10,0" SelectionChanged="CaptionBackend_Changed">
+                                        <ComboBoxItem Content="Ollama (127.0.0.1:11434)"/>
+                                        <ComboBoxItem Content="Haven / llama-server (:11436)"/>
+                                        <ComboBoxItem Content="llama-server (127.0.0.1:8080)"/>
+                                        <ComboBoxItem Content="LM Studio (127.0.0.1:1234)"/>
+                                        <ComboBoxItem Content="Custom URL"/>
+                                    </ComboBox>
+                                    <TextBlock Text="URL:" VerticalAlignment="Center" Foreground="#94A3B8" Margin="0,0,6,0"/>
+                                    <TextBox x:Name="CaptionEndpointBox" Width="205" Text="http://127.0.0.1:11434" Margin="0,0,8,0"/>
+                                    <Button Content="Auto-Detect" Style="{StaticResource SecondaryBtn}" Margin="0,0,6,0" Click="AutoDetectVision_Click" ToolTip="Auto-detect live Ollama (:11434) or Haven/llama-server (:11436 / :8080)"/>
+                                    <Button Content="Probe Models" Style="{StaticResource SecondaryBtn}" Click="ProbeVision_Click"/>
+                                </WrapPanel>
+
+                                <!-- Row 2: Vision Model Dropdown + Style + Actions -->
                                 <WrapPanel>
-                                    <Button Content="Auto-Caption From Filenames (Zero Server)" Style="{StaticResource CyanBtn}" Margin="0,0,12,0" Click="FallbackCaptions_Click"/>
-                                    <TextBlock Text="Vision URL:" VerticalAlignment="Center" Foreground="#94A3B8" Margin="0,0,6,0"/>
-                                    <TextBox x:Name="CaptionEndpointBox" Width="185" Text="http://127.0.0.1:11436" Margin="0,0,6,0"/>
-                                    <Button Content="Probe" Style="{StaticResource SecondaryBtn}" Margin="0,0,8,0" Click="ProbeVision_Click"/>
-                                    <TextBox x:Name="CaptionModelBox" Width="115" Text="auto" Margin="0,0,8,0"/>
-                                    <ComboBox x:Name="CaptionStyleBox" Width="112" SelectedIndex="0" Margin="0,0,8,0">
+                                    <TextBlock Text="Model:" VerticalAlignment="Center" Foreground="#94A3B8" Margin="0,0,6,0"/>
+                                    <ComboBox x:Name="CaptionModelBox" Width="225" Margin="0,0,10,0"/>
+                                    <TextBlock Text="Style:" VerticalAlignment="Center" Foreground="#94A3B8" Margin="0,0,6,0"/>
+                                    <ComboBox x:Name="CaptionStyleBox" Width="112" SelectedIndex="0" Margin="0,0,10,0">
                                         <ComboBoxItem Content="Dense Prose"/>
                                         <ComboBoxItem Content="Short Tags"/>
                                     </ComboBox>
                                     <Button Content="Test 1 Img..." Style="{StaticResource SecondaryBtn}" Margin="0,0,8,0" Click="TestCaptionImage_Click"/>
-                                    <Button x:Name="RunCaptionBtn" Content="Vision Caption Folder" Style="{StaticResource PrimaryBtn}" Click="RunCaptionDir_Click"/>
+                                    <Button x:Name="RunCaptionBtn" Content="Vision Caption Folder" Style="{StaticResource PrimaryBtn}" Margin="0,0,10,0" Click="RunCaptionDir_Click"/>
+                                    <Button Content="Auto-Caption Filenames (Zero Server)" Style="{StaticResource CyanBtn}" Click="FallbackCaptions_Click"/>
                                 </WrapPanel>
                             </StackPanel>
                         </Border>

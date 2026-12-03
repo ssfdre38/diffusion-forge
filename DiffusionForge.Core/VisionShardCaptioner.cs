@@ -61,10 +61,44 @@ public static class VisionShardCaptioner
 {
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
-    private static readonly string[] VisionModelHints =
+    private static readonly string[] PrimaryVisionHints =
     [
-        "mmproj", "multimodal", "vision", "gemma4", "gemma4.5", "ava-4.5", "llava", "-vl", "vl:", "moondream", "pixtral", "qwen2.5vl", "qwen3.5"
+        "mmproj", "multimodal", "llava", "vision", "-vl", "vl:", "moondream", "pixtral", "qwen2.5vl", "minicpm-v"
     ];
+
+    private static readonly string[] SecondaryVisionHints =
+    [
+        "gemma4", "gemma4.5", "ava-4.5", "qwen3.5"
+    ];
+
+    public sealed record DetectedVisionEndpoint(string ProviderName, string EndpointUrl, bool VisionConfirmed, List<string> Models);
+
+    /// <summary>Probes common local Vision LLM endpoints (Haven :11436, Ollama :11434, llama-server :8080) and returns the first live server.</summary>
+    public static async Task<DetectedVisionEndpoint?> AutoDetectEndpointAsync(CancellationToken ct = default)
+    {
+        (string Name, string Url)[] candidates =
+        [
+            ("Haven / llama-server", "http://127.0.0.1:11436"),
+            ("Ollama", "http://127.0.0.1:11434"),
+            ("llama-server", "http://127.0.0.1:8080")
+        ];
+
+        foreach (var (name, url) in candidates)
+        {
+            using var quickCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            quickCts.CancelAfter(TimeSpan.FromSeconds(2));
+            try
+            {
+                var (vision, models) = await DiscoverVisionModelsAsync(url, null, quickCts.Token).ConfigureAwait(false);
+                if (vision || models.Count > 0)
+                {
+                    return new DetectedVisionEndpoint(name, url, vision, models);
+                }
+            }
+            catch { }
+        }
+        return null;
+    }
 
     private static readonly string[] RefusalSnippets =
     [
@@ -165,10 +199,17 @@ public static class VisionShardCaptioner
             catch { }
         }
 
-        // Rank vision-hinted models first
+        // Rank explicit multimodal/vision models (llava, mmproj, multimodal, vision) highest, then multimodal-capable families
+        static int VisionRank(string name)
+        {
+            if (PrimaryVisionHints.Any(h => name.Contains(h, StringComparison.OrdinalIgnoreCase))) return 2;
+            if (SecondaryVisionHints.Any(h => name.Contains(h, StringComparison.OrdinalIgnoreCase))) return 1;
+            return 0;
+        }
+
         var ranked = found
             .Distinct(StringComparer.OrdinalIgnoreCase)
-            .OrderByDescending(m => VisionModelHints.Any(h => m.Contains(h, StringComparison.OrdinalIgnoreCase)))
+            .OrderByDescending(VisionRank)
             .ToList();
 
         return (visionConfirmed, ranked);
@@ -382,6 +423,14 @@ public static class VisionShardCaptioner
         using var body = new StringContent(JsonSerializer.Serialize(payload), Utf8NoBom, "application/json");
         using var resp = await http.PostAsync(uri, body, ct).ConfigureAwait(false);
         string respText = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+
+        // Fallback to native Ollama /api/chat if /v1/chat/completions rejects OpenAI multimodal fields on older Ollama builds
+        if (!resp.IsSuccessStatusCode && ((int)resp.StatusCode is 400 or 404 or 422) && !baseUrl.EndsWith("/v1/chat/completions", StringComparison.OrdinalIgnoreCase))
+        {
+            string? ollamaText = await TryRequestOllamaNativeVisionAsync(http, baseUrl, model, prompt, imgBytes, options, ct).ConfigureAwait(false);
+            if (ollamaText is not null) return ollamaText;
+        }
+
         if (!resp.IsSuccessStatusCode)
         {
             throw new HttpRequestException($"Vision caption HTTP {(int)resp.StatusCode}: {respText}");
@@ -398,6 +447,44 @@ public static class VisionShardCaptioner
             return text;
         }
         return string.Empty;
+    }
+
+    private static async Task<string?> TryRequestOllamaNativeVisionAsync(
+        HttpClient http,
+        string baseUrl,
+        string model,
+        string prompt,
+        byte[] imgBytes,
+        VisionCaptionOptions options,
+        CancellationToken ct)
+    {
+        try
+        {
+            var payload = new
+            {
+                model,
+                stream = false,
+                options = new { temperature = 0.2, num_predict = Math.Clamp(options.MaxTokens, 32, 1024) },
+                messages = new object[]
+                {
+                    new { role = "system", content = ObjectiveSystemPrompt },
+                    new { role = "user", content = prompt, images = new[] { Convert.ToBase64String(imgBytes) } }
+                }
+            };
+            using var body = new StringContent(JsonSerializer.Serialize(payload), Utf8NoBom, "application/json");
+            using var resp = await http.PostAsync($"{baseUrl}/api/chat", body, ct).ConfigureAwait(false);
+            if (!resp.IsSuccessStatusCode) return null;
+            string txt = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            using var doc = JsonDocument.Parse(txt);
+            if (doc.RootElement.TryGetProperty("message", out var msg) &&
+                msg.TryGetProperty("content", out var content) &&
+                content.GetString() is string reply)
+            {
+                return reply;
+            }
+        }
+        catch { }
+        return null;
     }
 
     private static HttpClient CreateClient(string? apiKey, int timeoutSec, HttpMessageHandler? handler)
