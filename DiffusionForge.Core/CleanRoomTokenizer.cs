@@ -99,7 +99,7 @@ public sealed partial class CleanRoomTokenizer
 
         if (captions.Count == 0 && !string.IsNullOrWhiteSpace(rawDir) && Directory.Exists(rawDir))
         {
-            foreach (string img in Directory.EnumerateFiles(rawDir, "*", SearchOption.AllDirectories)
+            foreach (string img in FoundryPaths.SafeEnumerateFiles(rawDir)
                          .Where(f => Path.GetExtension(f).ToLowerInvariant() is ".png" or ".jpg" or ".jpeg" or ".webp" or ".bmp")
                          .OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
             {
@@ -116,7 +116,7 @@ public sealed partial class CleanRoomTokenizer
 
             if (captions.Count == 0)
             {
-                foreach (string txt in Directory.EnumerateFiles(rawDir, "*.txt", SearchOption.AllDirectories)
+                foreach (string txt in FoundryPaths.SafeEnumerateFiles(rawDir, "*.txt")
                              .OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
                 {
                     string c = File.ReadAllText(txt).Trim();

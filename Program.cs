@@ -49,6 +49,15 @@ internal static class Program
         {
             ShutdownMode = System.Windows.ShutdownMode.OnMainWindowClose
         };
+        app.DispatcherUnhandledException += (_, e) =>
+        {
+            System.Windows.MessageBox.Show(
+                $"Diffusion Forge caught an unexpected error:\n\n{e.Exception.Message}",
+                "Diffusion Forge",
+                System.Windows.MessageBoxButton.OK,
+                System.Windows.MessageBoxImage.Warning);
+            e.Handled = true;
+        };
         var window = new DiffusionForge.App.MainWindow();
         app.Run(window);
         return 0;

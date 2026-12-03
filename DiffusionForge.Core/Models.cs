@@ -203,6 +203,48 @@ public static class FoundryPaths
     public static StringComparison PathComparison =>
         OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
 
+    private static readonly string[] IgnoredNasFolders =
+        ["#recycle", "#snapshot", "@eaDir", "$RECYCLE.BIN", "System Volume Information", ".zfs", ".Trash-1000"];
+
+    /// <summary>
+    /// Safely enumerates files recursively without crashing on NAS/SMB restricted system folders
+    /// (#recycle, #snapshot, @eaDir, $RECYCLE.BIN, System Volume Information) or symlink cycles.
+    /// </summary>
+    public static IEnumerable<string> SafeEnumerateFiles(string rootDir, string searchPattern = "*")
+    {
+        string dir = ExpandPath(rootDir);
+        if (!Directory.Exists(dir)) yield break;
+
+        var opts = new EnumerationOptions
+        {
+            RecurseSubdirectories = true,
+            IgnoreInaccessible = true,
+            ReturnSpecialDirectories = false,
+            AttributesToSkip = FileAttributes.System | FileAttributes.ReparsePoint
+        };
+
+        foreach (string f in Directory.EnumerateFiles(dir, searchPattern, opts))
+        {
+            if (IsInsideIgnoredFolder(f)) continue;
+            yield return f;
+        }
+    }
+
+    public static bool IsInsideIgnoredFolder(string path)
+    {
+        foreach (string bad in IgnoredNasFolders)
+        {
+            if (path.Contains($"\\{bad}\\", StringComparison.OrdinalIgnoreCase) ||
+                path.Contains($"/{bad}/", StringComparison.OrdinalIgnoreCase) ||
+                path.EndsWith($"\\{bad}", StringComparison.OrdinalIgnoreCase) ||
+                path.EndsWith($"/{bad}", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /// <summary>
     /// Reads persistent mapped Windows network/NAS drives from HKCU\Network (zero-NuGet Win32 API).
     /// Crucial when running in an elevated Administrator logon session where UAC hides standard-user drive letters (e.g. N: -> \\nas\storage).

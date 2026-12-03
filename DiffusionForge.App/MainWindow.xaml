@@ -814,6 +814,7 @@
                                         <ColumnDefinition Width="*"/>
                                         <ColumnDefinition Width="Auto"/>
                                         <ColumnDefinition Width="Auto"/>
+                                        <ColumnDefinition Width="Auto"/>
                                     </Grid.ColumnDefinitions>
                                     <StackPanel Grid.Column="0" Margin="0,0,8,0">
                                         <TextBlock Text="New Model Name" Foreground="#94A3B8" FontSize="11" Margin="0,0,0,3"/>
@@ -821,10 +822,11 @@
                                     </StackPanel>
                                     <StackPanel Grid.Column="1" Margin="0,0,8,0">
                                         <TextBlock Text="Model Project Directory" Foreground="#94A3B8" FontSize="11" Margin="0,0,0,3"/>
-                                        <TextBox x:Name="ProjectDirBox" Tag="Select folder where project &amp; weights will live"/>
+                                        <TextBox x:Name="ProjectDirBox" Tag="Select folder where project &amp; weights will live (or N:\ / \\nas\...)"/>
                                     </StackPanel>
                                     <Button Grid.Column="2" Content="Browse..." Style="{StaticResource SecondaryBtn}" VerticalAlignment="Bottom" Margin="0,0,6,0" Click="BrowseProjectDir_Click"/>
-                                    <Button Grid.Column="3" Content="Open Existing..." Style="{StaticResource SecondaryBtn}" VerticalAlignment="Bottom" Click="OpenProject_Click"/>
+                                    <Button Grid.Column="3" Content="NAS..." Style="{StaticResource CyanBtn}" VerticalAlignment="Bottom" Margin="0,0,6,0" Click="BrowseProjectDirNas_Click" ToolTip="Zero-hang async NAS / UNC / mapped network drive browser"/>
+                                    <Button Grid.Column="4" Content="Open Existing..." Style="{StaticResource SecondaryBtn}" VerticalAlignment="Bottom" Click="OpenProject_Click"/>
                                 </Grid>
 
                                 <!-- Row 2: Visual Mode Cards -->
@@ -988,14 +990,16 @@
                                 </DockPanel>
                                 <UniformGrid Columns="2" Margin="0,0,0,10">
                                     <StackPanel Margin="0,0,10,0">
-                                        <TextBlock Text="Raw Training Images Folder (Drag &amp; drop any folder here)" Foreground="#94A3B8" FontSize="11" Margin="0,0,0,3"/>
+                                        <TextBlock Text="Raw Training Images Folder (Drag &amp; drop, Browse, or click NAS)" Foreground="#94A3B8" FontSize="11" Margin="0,0,0,3"/>
                                         <Grid>
                                             <Grid.ColumnDefinitions>
                                                 <ColumnDefinition Width="*"/>
                                                 <ColumnDefinition Width="Auto"/>
+                                                <ColumnDefinition Width="Auto"/>
                                             </Grid.ColumnDefinitions>
-                                            <TextBox x:Name="RawImagesDirBox" Grid.Column="0" Tag="Folder containing PNG / JPG / WebP / BMP training images" Margin="0,0,6,0"/>
-                                            <Button Grid.Column="1" Content="Browse..." Style="{StaticResource SecondaryBtn}" Click="BrowseRawImages_Click"/>
+                                            <TextBox x:Name="RawImagesDirBox" Grid.Column="0" Tag="Folder containing PNG / JPG / WebP / BMP training images (or N:\...)" Margin="0,0,6,0"/>
+                                            <Button Grid.Column="1" Content="Browse..." Style="{StaticResource SecondaryBtn}" Margin="0,0,6,0" Click="BrowseRawImages_Click"/>
+                                            <Button Grid.Column="2" Content="NAS..." Style="{StaticResource CyanBtn}" Click="BrowseRawImagesNas_Click" ToolTip="Browse mapped NAS drives (e.g. N:) &amp; UNC shares directly with zero hang"/>
                                         </Grid>
                                     </StackPanel>
                                     <StackPanel>
@@ -1004,9 +1008,11 @@
                                             <Grid.ColumnDefinitions>
                                                 <ColumnDefinition Width="*"/>
                                                 <ColumnDefinition Width="Auto"/>
+                                                <ColumnDefinition Width="Auto"/>
                                             </Grid.ColumnDefinitions>
                                             <TextBox x:Name="ShardsDirBox" Grid.Column="0" Tag="&lt;project&gt;\shards" Margin="0,0,6,0"/>
-                                            <Button Grid.Column="1" Content="Browse..." Style="{StaticResource SecondaryBtn}" Click="BrowseShardsDir_Click"/>
+                                            <Button Grid.Column="1" Content="Browse..." Style="{StaticResource SecondaryBtn}" Margin="0,0,6,0" Click="BrowseShardsDir_Click"/>
+                                            <Button Grid.Column="2" Content="NAS..." Style="{StaticResource CyanBtn}" Click="BrowseShardsDirNas_Click" ToolTip="Browse mapped NAS drives &amp; UNC shares directly"/>
                                         </Grid>
                                     </StackPanel>
                                 </UniformGrid>

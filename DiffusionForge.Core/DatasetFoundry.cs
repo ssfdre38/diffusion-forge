@@ -340,17 +340,20 @@ public static class DatasetFoundry
         CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(options);
-        string inDir = FoundryPaths.ExpandPath(options.InputDirectory);
-        string outDir = FoundryPaths.ExpandPath(options.OutputShardsDirectory);
-        if (!Directory.Exists(inDir))
+        string inDir = await Task.Run(() => FoundryPaths.ExpandPath(options.InputDirectory), ct).ConfigureAwait(false);
+        string outDir = await Task.Run(() => FoundryPaths.ExpandPath(options.OutputShardsDirectory), ct).ConfigureAwait(false);
+
+        bool inExists = await Task.Run(() => Directory.Exists(inDir), ct).ConfigureAwait(false);
+        if (!inExists)
             throw new DirectoryNotFoundException($"Input dataset directory not found: {inDir}");
 
         Directory.CreateDirectory(outDir);
+        progress?.Report($"[Foundry] Discovering candidate images in {inDir}...");
 
-        string[] files = Directory.EnumerateFiles(inDir, "*", SearchOption.AllDirectories)
+        string[] files = await Task.Run(() => FoundryPaths.SafeEnumerateFiles(inDir)
             .Where(f => CandidateExtensions.Contains(Path.GetExtension(f)))
             .OrderBy(f => f, StringComparer.OrdinalIgnoreCase)
-            .ToArray();
+            .ToArray(), ct).ConfigureAwait(false);
 
         progress?.Report($"[Foundry] Scanning {files.Length:N0} candidate files in {inDir}...");
 
@@ -542,13 +545,14 @@ public static class DatasetFoundry
         bool overwriteExisting = false,
         CancellationToken ct = default)
     {
-        string dir = FoundryPaths.ExpandPath(directory);
-        if (!Directory.Exists(dir)) throw new DirectoryNotFoundException($"Directory not found: {dir}");
+        string dir = await Task.Run(() => FoundryPaths.ExpandPath(directory), ct).ConfigureAwait(false);
+        if (!await Task.Run(() => Directory.Exists(dir), ct).ConfigureAwait(false))
+            throw new DirectoryNotFoundException($"Directory not found: {dir}");
 
-        string[] images = Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories)
+        string[] images = await Task.Run(() => FoundryPaths.SafeEnumerateFiles(dir)
             .Where(f => Path.GetExtension(f).ToLowerInvariant() is ".png" or ".jpg" or ".jpeg" or ".webp" or ".bmp")
             .OrderBy(f => f, StringComparer.OrdinalIgnoreCase)
-            .ToArray();
+            .ToArray(), ct).ConfigureAwait(false);
 
         int written = 0, skipped = 0;
         foreach (string img in images)

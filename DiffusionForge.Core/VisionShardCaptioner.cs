@@ -215,14 +215,15 @@ public static class VisionShardCaptioner
         CancellationToken ct = default,
         HttpMessageHandler? httpHandler = null)
     {
-        string dir = FoundryPaths.ExpandPath(directory);
-        if (!Directory.Exists(dir)) throw new DirectoryNotFoundException($"Directory not found: {dir}");
+        string dir = await Task.Run(() => FoundryPaths.ExpandPath(directory), ct).ConfigureAwait(false);
+        if (!await Task.Run(() => Directory.Exists(dir), ct).ConfigureAwait(false))
+            throw new DirectoryNotFoundException($"Directory not found: {dir}");
 
         string model = await ResolveModelAsync(options, ct, httpHandler).ConfigureAwait(false);
-        string[] images = Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories)
+        string[] images = await Task.Run(() => FoundryPaths.SafeEnumerateFiles(dir)
             .Where(p => Path.GetExtension(p).ToLowerInvariant() is ".png" or ".jpg" or ".jpeg" or ".webp" or ".bmp")
             .OrderBy(p => p, StringComparer.OrdinalIgnoreCase)
-            .ToArray();
+            .ToArray(), ct).ConfigureAwait(false);
 
         using var http = CreateClient(options.ApiKey, options.TimeoutSeconds, httpHandler);
 
