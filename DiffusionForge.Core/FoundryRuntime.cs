@@ -130,7 +130,7 @@ public static class FoundryRuntime
         string? explicitPython = null,
         CancellationToken ct = default)
     {
-        string? py = ResolvePythonExecutable(projectDir, explicitPython);
+        string? py = await Task.Run(() => ResolvePythonExecutable(projectDir, explicitPython), ct).ConfigureAwait(false);
         if (string.IsNullOrWhiteSpace(py))
         {
             return new FoundryEnvironmentReport
@@ -217,12 +217,12 @@ public static class FoundryRuntime
         IProgress<string>? log = null,
         CancellationToken ct = default)
     {
-        string full = Path.GetFullPath(projectDir);
+        string full = await Task.Run(() => FoundryPaths.ExpandPath(projectDir), ct).ConfigureAwait(false);
         string reqPath = Path.Combine(full, "requirements.txt");
         if (!File.Exists(reqPath))
             throw new FileNotFoundException($"requirements.txt not found in {full}. Initialize the model project first.");
 
-        string py = ResolvePythonExecutable(null, basePython)
+        string py = await Task.Run(() => ResolvePythonExecutable(null, basePython), ct).ConfigureAwait(false)
                     ?? throw new InvalidOperationException("No system Python 3.10+ found on PATH.");
 
         string venvDir = Path.Combine(full, ".venv");
@@ -238,7 +238,7 @@ public static class FoundryRuntime
             : Path.Combine(venvDir, "bin", "python");
 
         var pipArgs = new List<string> { "-m", "pip", "install", "-r", reqPath };
-        if (HasNvidiaGpu())
+        if (await Task.Run(HasNvidiaGpu, ct).ConfigureAwait(false))
         {
             log?.Report("[Env] NVIDIA GPU detected via nvidia-smi — enabling PyTorch CUDA wheel index.");
             pipArgs.Add("--extra-index-url");
@@ -277,30 +277,46 @@ public static class FoundryRuntime
         CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(options);
-        string dir = FoundryPaths.ExpandPath(options.ProjectDirectory);
-        var profile = DitBlueprint.LoadProject(dir);
 
-        string py = ResolvePythonExecutable(dir, options.PythonExecutable)
-                    ?? throw new InvalidOperationException("Python not found. Run 'doctor' or create a project .venv first.");
-
-        string phase = options.Phase.Trim().ToLowerInvariant();
-        string shardsDir = string.IsNullOrWhiteSpace(options.ShardsDirOverride) ? Path.Combine(dir, "shards") : FoundryPaths.ExpandPath(options.ShardsDirOverride);
-        string rawDir = !string.IsNullOrWhiteSpace(options.RawImagesDirOverride)
-            ? FoundryPaths.ExpandPath(options.RawImagesDirOverride)
-            : (string.IsNullOrWhiteSpace(profile.RawImagesDir) ? "" : FoundryPaths.ExpandPath(profile.RawImagesDir));
-
-        // Native C# Clean-Room Tokenizer pre-build (Zero Python!) before GPU/TPU backprop starts
-        if (profile.Mode == FoundryMode.CleanRoomScratch && !options.SyntheticSmokeTest)
+        // Run all filesystem, registry/NAS path expansion, Python probing, and tokenizer pre-building
+        // off the caller's thread so WPF UI stays 100% responsive (never triggers AppHangB1).
+        var prep = await Task.Run(() =>
         {
-            string tokPath = Path.Combine(dir, "out", "tokenizer.json");
-            if (!File.Exists(tokPath))
+            ct.ThrowIfCancellationRequested();
+            string resolvedDir = FoundryPaths.ExpandPath(options.ProjectDirectory);
+            var loadedProfile = DitBlueprint.LoadProject(resolvedDir);
+            string resolvedPy = ResolvePythonExecutable(resolvedDir, options.PythonExecutable)
+                                ?? throw new InvalidOperationException("Python not found. Run 'doctor' or create a project .venv first.");
+
+            string resolvedShards = string.IsNullOrWhiteSpace(options.ShardsDirOverride)
+                ? Path.Combine(resolvedDir, "shards")
+                : FoundryPaths.ExpandPath(options.ShardsDirOverride);
+            string resolvedRaw = !string.IsNullOrWhiteSpace(options.RawImagesDirOverride)
+                ? FoundryPaths.ExpandPath(options.RawImagesDirOverride)
+                : (string.IsNullOrWhiteSpace(loadedProfile.RawImagesDir) ? "" : FoundryPaths.ExpandPath(loadedProfile.RawImagesDir));
+
+            // Native C# Clean-Room Tokenizer pre-build (Zero Python, seek-only .tar caption scan!)
+            if (loadedProfile.Mode == FoundryMode.CleanRoomScratch && !options.SyntheticSmokeTest)
             {
-                log?.Report("[Native C#] Training CleanRoomTokenizer vocabulary from dataset captions...");
-                var tok = CleanRoomTokenizer.TrainFromDataset(shardsDir, rawDir, profile.CleanRoomVocabSize);
-                tok.Save(tokPath);
-                log?.Report($"[Native C#] Saved {tok.Vocab.Count:N0}-token vocabulary -> {tokPath}");
+                string tokPath = Path.Combine(resolvedDir, "out", "tokenizer.json");
+                if (!File.Exists(tokPath))
+                {
+                    log?.Report("[Native C#] Training CleanRoomTokenizer vocabulary from dataset captions...");
+                    var tok = CleanRoomTokenizer.TrainFromDataset(resolvedShards, resolvedRaw, loadedProfile.CleanRoomVocabSize, log, ct);
+                    tok.Save(tokPath);
+                    log?.Report($"[Native C#] Saved {tok.Vocab.Count:N0}-token vocabulary -> {tokPath}");
+                }
             }
-        }
+
+            return (Dir: resolvedDir, Profile: loadedProfile, Python: resolvedPy, ShardsDir: resolvedShards, RawDir: resolvedRaw);
+        }, ct).ConfigureAwait(false);
+
+        string dir = prep.Dir;
+        var profile = prep.Profile;
+        string py = prep.Python;
+        string phase = options.Phase.Trim().ToLowerInvariant();
+        string shardsDir = prep.ShardsDir;
+        string rawDir = prep.RawDir;
 
         if (phase is "vae" or "all" && profile.Mode == FoundryMode.CleanRoomScratch)
         {
@@ -382,24 +398,26 @@ public static class FoundryRuntime
         CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(options);
-        string targetPath = FoundryPaths.ExpandPath(options.ProjectDirectory);
-        string? ckptPath = string.IsNullOrWhiteSpace(options.DitCheckpointPath) ? null : FoundryPaths.ExpandPath(options.DitCheckpointPath);
+        var resolved = await Task.Run(() =>
+        {
+            string targetPath = FoundryPaths.ExpandPath(options.ProjectDirectory);
+            string? ckptPath = string.IsNullOrWhiteSpace(options.DitCheckpointPath) ? null : FoundryPaths.ExpandPath(options.DitCheckpointPath);
+            bool directFileBundle = File.Exists(targetPath) && targetPath.EndsWith(".safetensors", StringComparison.OrdinalIgnoreCase);
+            bool explicitBundle = ckptPath is not null &&
+                                  File.Exists(ckptPath) &&
+                                  (ckptPath.EndsWith("_bundle.safetensors", StringComparison.OrdinalIgnoreCase) ||
+                                   CheckpointInspector.Inspect(ckptPath).DetectedArchitecture == DiffusionArch.HavenBundle);
+            return (TargetPath: targetPath, DirectOrExplicitBundle: directFileBundle || explicitBundle);
+        }, ct).ConfigureAwait(false);
 
-        // Allow passing a standalone HavenBundle .safetensors directly (ZERO project.json & ZERO Python!)
-        bool directFileBundle = File.Exists(targetPath) && targetPath.EndsWith(".safetensors", StringComparison.OrdinalIgnoreCase);
-        bool explicitBundle = ckptPath is not null &&
-                              File.Exists(ckptPath) &&
-                              (ckptPath.EndsWith("_bundle.safetensors", StringComparison.OrdinalIgnoreCase) ||
-                               CheckpointInspector.Inspect(ckptPath).DetectedArchitecture == DiffusionArch.HavenBundle);
-
-        if (directFileBundle || explicitBundle)
+        if (resolved.DirectOrExplicitBundle)
         {
             var nativeResult = await NativeImageGenerator.GenerateAsync(options, log, ct).ConfigureAwait(false);
             return nativeResult.OutputImagePath;
         }
 
-        string dir = targetPath;
-        var profile = DitBlueprint.LoadProject(dir);
+        string dir = resolved.TargetPath;
+        var profile = await Task.Run(() => DitBlueprint.LoadProject(dir), ct).ConfigureAwait(false);
 
         if (profile.Mode == FoundryMode.CleanRoomScratch)
         {
@@ -407,7 +425,7 @@ public static class FoundryRuntime
             return nativeResult.OutputImagePath;
         }
 
-        string py = ResolvePythonExecutable(dir, options.PythonExecutable)
+        string py = await Task.Run(() => ResolvePythonExecutable(dir, options.PythonExecutable), ct).ConfigureAwait(false)
                     ?? throw new InvalidOperationException("Hybrid open-VAE generation requires Python + diffusers. Clean-Room models run 100% natively in C# with zero Python.");
 
         string outImg = string.IsNullOrWhiteSpace(options.OutputImagePath)
@@ -512,7 +530,11 @@ public static class FoundryRuntime
                 if (ev is not null)
                 {
                     telemetry?.Report(ev);
-                    if (ev.EventType == "step")
+                    if (ev.EventType == "start")
+                    {
+                        log?.Report($"[{ev.Phase.ToUpperInvariant()}{(ev.Stage > 0 ? $" S{ev.Stage}" : "")}] Started ({ev.Parameters:N0} params | target={ev.TotalSteps:N0} steps)...");
+                    }
+                    else if (ev.EventType == "step")
                     {
                         log?.Report($"[{ev.Phase.ToUpperInvariant()}{(ev.Stage > 0 ? $" S{ev.Stage}" : "")}] step {ev.Step}/{ev.TotalSteps} | loss={ev.Loss:0.00000} | lr={ev.LearningRate:0.##E-0} | {ev.StepsPerSec:0.00} step/s");
                     }

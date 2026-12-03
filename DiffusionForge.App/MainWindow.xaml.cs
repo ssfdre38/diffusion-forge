@@ -1045,10 +1045,7 @@ public partial class MainWindow : Window
     private async void StartTrain_Click(object sender, RoutedEventArgs e)
     {
         string projDir = ProjectDirBox.Text.Trim();
-        if (!File.Exists(Path.Combine(projDir, "project.json")))
-        {
-            InitProject_Click(sender, e);
-        }
+        var currentProfile = BuildCurrentProfile();
 
         (string phase, int stage) = TrainPhaseBox.SelectedIndex switch
         {
@@ -1060,18 +1057,28 @@ public partial class MainWindow : Window
             _ => ("all", 1)
         };
         int maxSteps = int.TryParse(TrainStepsOverrideBox.Text, CultureInfo.InvariantCulture, out int ms) ? ms : 0;
+        bool synthetic = TrainSyntheticCheck.IsChecked == true;
+        string? shardsOverride = string.IsNullOrWhiteSpace(ShardsDirBox.Text) ? null : ShardsDirBox.Text.Trim();
+        string? rawOverride = string.IsNullOrWhiteSpace(RawImagesDirBox.Text) ? null : RawImagesDirBox.Text.Trim();
+        string? valPrompt = string.IsNullOrWhiteSpace(TrainValPromptBox.Text) ? null : TrainValPromptBox.Text.Trim();
 
         _lossHistory.Clear();
         RedrawLossChart();
         TrainLogBox.Clear();
         TrainProgressBar.Value = 0;
+        LiveStepLbl.Text = "Preparing...";
         StartTrainBtn.IsEnabled = false;
         StopTrainBtn.IsEnabled = true;
         _trainCts = new CancellationTokenSource();
-        SetStatus($"Training ({phase}) in progress...", "#06B6D4");
+        var token = _trainCts.Token;
+        SetStatus($"Preparing & starting training ({phase})...", "#06B6D4");
 
         var log = new Progress<string>(line =>
         {
+            if (TrainLogBox.Text.Length > 140_000)
+            {
+                TrainLogBox.Text = TrainLogBox.Text[^70_000..];
+            }
             TrainLogBox.AppendText(line + Environment.NewLine);
             TrainLogBox.ScrollToEnd();
         });
@@ -1079,17 +1086,27 @@ public partial class MainWindow : Window
 
         try
         {
+            // Ensure project.json & train_kernel.py exist off the UI thread (safe even for NAS project dirs)
+            await Task.Run(() =>
+            {
+                string resolvedProj = FoundryPaths.ExpandPath(projDir);
+                if (!File.Exists(Path.Combine(resolvedProj, "project.json")))
+                {
+                    ScratchDitEmitter.Emit(currentProfile, resolvedProj);
+                }
+            }, token);
+
             int rc = await FoundryRuntime.RunTrainingAsync(new TrainingRunOptions
             {
                 ProjectDirectory = projDir,
                 Phase = phase,
                 Stage = stage,
-                SyntheticSmokeTest = TrainSyntheticCheck.IsChecked == true,
+                SyntheticSmokeTest = synthetic,
                 MaxStepsOverride = maxSteps,
-                ShardsDirOverride = string.IsNullOrWhiteSpace(ShardsDirBox.Text) ? null : ShardsDirBox.Text.Trim(),
-                RawImagesDirOverride = string.IsNullOrWhiteSpace(RawImagesDirBox.Text) ? null : RawImagesDirBox.Text.Trim(),
-                ValidationPrompt = string.IsNullOrWhiteSpace(TrainValPromptBox.Text) ? null : TrainValPromptBox.Text.Trim()
-            }, log, telemetry, _trainCts.Token);
+                ShardsDirOverride = shardsOverride,
+                RawImagesDirOverride = rawOverride,
+                ValidationPrompt = valPrompt
+            }, log, telemetry, token);
 
             RefreshCheckpointsList();
             SetStatus(rc == 0
@@ -1119,7 +1136,13 @@ public partial class MainWindow : Window
 
     private void HandleTelemetry(TrainingTelemetryEvent ev)
     {
-        if (ev.EventType == "step")
+        if (ev.EventType == "start")
+        {
+            string tag = ev.Phase.ToUpperInvariant() + (ev.Stage > 0 ? $" S{ev.Stage}" : "");
+            LiveStepLbl.Text = $"{tag} 0/{ev.TotalSteps:N0}";
+            TrainProgressBar.Value = 0;
+        }
+        else if (ev.EventType == "step")
         {
             string tag = ev.Phase.ToUpperInvariant() + (ev.Stage > 0 ? $" S{ev.Stage}" : "");
             LiveStepLbl.Text = $"{tag} {ev.Step:N0}/{ev.TotalSteps:N0}";

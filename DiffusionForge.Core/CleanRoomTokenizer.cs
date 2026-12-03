@@ -79,48 +79,76 @@ public sealed partial class CleanRoomTokenizer
         return new CleanRoomTokenizer(vocab);
     }
 
-    /// <summary>Trains a clean-room vocabulary directly from packed WebDataset .tar shards or raw .txt sidecars.</summary>
-    public static CleanRoomTokenizer TrainFromDataset(string? shardsDir, string? rawDir, int vocabSize = 4096)
+    /// <summary>
+    /// Trains a clean-room vocabulary directly from packed WebDataset .tar shards (seeking past image bytes in O(1)
+    /// so 25GB+ shard sets scan in milliseconds with minimal RAM) or raw .txt sidecars.
+    /// </summary>
+    public static CleanRoomTokenizer TrainFromDataset(
+        string? shardsDir,
+        string? rawDir,
+        int vocabSize = 4096,
+        IProgress<string>? progress = null,
+        CancellationToken ct = default)
     {
         var captions = new List<string>();
-        if (!string.IsNullOrWhiteSpace(shardsDir) && Directory.Exists(shardsDir))
+        if (!string.IsNullOrWhiteSpace(shardsDir))
         {
-            foreach (string tarPath in Directory.EnumerateFiles(shardsDir, "*.tar").OrderBy(p => p, StringComparer.OrdinalIgnoreCase))
+            string expandedShards = FoundryPaths.ExpandPath(shardsDir);
+            if (Directory.Exists(expandedShards))
             {
-                foreach (var (name, data) in PosixTarWriter.ReadAllEntries(tarPath))
+                string[] tarFiles = Directory.EnumerateFiles(expandedShards, "*.tar")
+                    .OrderBy(p => p, StringComparer.OrdinalIgnoreCase)
+                    .ToArray();
+
+                if (tarFiles.Length > 0)
                 {
-                    if (name.EndsWith(".txt", StringComparison.OrdinalIgnoreCase))
+                    progress?.Report($"[Tokenizer] Seeking .txt captions across {tarFiles.Length:N0} .tar shards (zero-copy image skip)...");
+                    for (int i = 0; i < tarFiles.Length; i++)
                     {
-                        captions.Add(Encoding.UTF8.GetString(data).Trim());
+                        ct.ThrowIfCancellationRequested();
+                        foreach (string cap in PosixTarWriter.EnumerateTextEntries(tarFiles[i], ct))
+                        {
+                            captions.Add(cap);
+                        }
+                        if (tarFiles.Length >= 10 && ((i + 1) % 10 == 0 || i + 1 == tarFiles.Length))
+                        {
+                            progress?.Report($"[Tokenizer] Scanned {i + 1:N0}/{tarFiles.Length:N0} shards ({captions.Count:N0} captions)...");
+                        }
                     }
                 }
             }
         }
 
-        if (captions.Count == 0 && !string.IsNullOrWhiteSpace(rawDir) && Directory.Exists(rawDir))
+        if (captions.Count == 0 && !string.IsNullOrWhiteSpace(rawDir))
         {
-            foreach (string img in FoundryPaths.SafeEnumerateFiles(rawDir)
-                         .Where(f => Path.GetExtension(f).ToLowerInvariant() is ".png" or ".jpg" or ".jpeg" or ".webp" or ".bmp")
-                         .OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
+            string expandedRaw = FoundryPaths.ExpandPath(rawDir);
+            if (Directory.Exists(expandedRaw))
             {
-                string txt = Path.ChangeExtension(img, ".txt");
-                if (File.Exists(txt))
-                {
-                    captions.Add(File.ReadAllText(txt).Trim());
-                }
-                else
-                {
-                    captions.Add(Path.GetFileNameWithoutExtension(img).Replace('_', ' ').Replace('-', ' '));
-                }
-            }
-
-            if (captions.Count == 0)
-            {
-                foreach (string txt in FoundryPaths.SafeEnumerateFiles(rawDir, "*.txt")
+                foreach (string img in FoundryPaths.SafeEnumerateFiles(expandedRaw)
+                             .Where(f => Path.GetExtension(f).ToLowerInvariant() is ".png" or ".jpg" or ".jpeg" or ".webp" or ".bmp")
                              .OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
                 {
-                    string c = File.ReadAllText(txt).Trim();
-                    if (!string.IsNullOrEmpty(c)) captions.Add(c);
+                    ct.ThrowIfCancellationRequested();
+                    string txt = Path.ChangeExtension(img, ".txt");
+                    if (File.Exists(txt))
+                    {
+                        captions.Add(File.ReadAllText(txt).Trim());
+                    }
+                    else
+                    {
+                        captions.Add(Path.GetFileNameWithoutExtension(img).Replace('_', ' ').Replace('-', ' '));
+                    }
+                }
+
+                if (captions.Count == 0)
+                {
+                    foreach (string txt in FoundryPaths.SafeEnumerateFiles(expandedRaw, "*.txt")
+                                 .OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        string c = File.ReadAllText(txt).Trim();
+                        if (!string.IsNullOrEmpty(c)) captions.Add(c);
+                    }
                 }
             }
         }

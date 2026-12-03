@@ -204,6 +204,55 @@ public sealed class PosixTarWriter : IDisposable
         }
         return entries;
     }
+
+    /// <summary>
+    /// Streams ONLY .txt caption entries from a POSIX ustar .tar shard by seeking directly past
+    /// image payloads in O(1) without allocating or reading gigabytes of image bytes.
+    /// </summary>
+    public static IEnumerable<string> EnumerateTextEntries(string tarPath, CancellationToken ct = default)
+    {
+        using var fs = new FileStream(tarPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, bufferSize: 4096, FileOptions.RandomAccess);
+        long fileLen = fs.Length;
+        byte[] hdr = new byte[512];
+
+        while (fs.Position + 512 <= fileLen)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (fs.Read(hdr, 0, 512) != 512) break;
+
+            bool allZero = true;
+            for (int i = 0; i < 512; i++)
+            {
+                if (hdr[i] != 0) { allZero = false; break; }
+            }
+            if (allZero) break;
+
+            int nameEnd = Array.IndexOf(hdr, (byte)0, 0, 100);
+            if (nameEnd < 0) nameEnd = 100;
+            string name = Encoding.UTF8.GetString(hdr, 0, nameEnd);
+
+            string sizeStr = Encoding.ASCII.GetString(hdr, 124, 12).Trim('\0', ' ');
+            long size = string.IsNullOrEmpty(sizeStr) ? 0 : Convert.ToInt64(sizeStr, 8);
+            if (size < 0 || fs.Position + size > fileLen) break;
+
+            long paddedSize = (size + 511) & ~511L;
+
+            if (name.EndsWith(".txt", StringComparison.OrdinalIgnoreCase) && size > 0 && size <= 4 * 1024 * 1024)
+            {
+                byte[] data = new byte[size];
+                fs.ReadExactly(data);
+                long rem = paddedSize - size;
+                if (rem > 0 && fs.Position + rem <= fileLen) fs.Seek(rem, SeekOrigin.Current);
+                string text = Encoding.UTF8.GetString(data).Trim();
+                if (!string.IsNullOrEmpty(text)) yield return text;
+            }
+            else if (paddedSize > 0)
+            {
+                long nextPos = Math.Min(fileLen, fs.Position + paddedSize);
+                fs.Seek(nextPos, SeekOrigin.Begin);
+            }
+        }
+    }
 }
 
 /// <summary>

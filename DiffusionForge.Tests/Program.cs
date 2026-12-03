@@ -819,6 +819,21 @@ public static class TestRunner
         Assert(parsed.ResolvedModel.Contains("CPUExecutionProvider"), $"Missing provider in ResolvedModel: {parsed.ResolvedModel}");
         Assert(parsed.ElapsedMs == 245 && !parsed.WasRefusal, $"Unexpected latency/refusal: {parsed.ElapsedMs}ms, refused={parsed.WasRefusal}");
         Assert(parsed.RawOutput.Contains("Rating") && parsed.RawOutput.Contains("Character") && parsed.RawOutput.Contains("Tags"), $"Unexpected RawOutput: {parsed.RawOutput}");
+
+        // Verify zero-copy seek-only POSIX tar caption enumeration skips binary image payloads cleanly.
+        string tarPath = Path.Combine(root, "seek_test.tar");
+        using (var fs = File.Create(tarPath))
+        using (var tw = new PosixTarWriter(fs))
+        {
+            tw.WriteEntry("000001.png", new byte[12345]); // non-512-aligned binary payload
+            tw.WriteEntry("000001.txt", Encoding.UTF8.GetBytes("cobalt mountain sunrise"));
+            tw.WriteEntry("000002.jpg", new byte[4096]);  // exact 512-multiple payload
+            tw.WriteEntry("000002.txt", Encoding.UTF8.GetBytes("neon cyberpunk skyline"));
+            tw.WriteEntry("000003.json", Encoding.UTF8.GetBytes("{\"w\":256}"));
+        }
+        var caps = PosixTarWriter.EnumerateTextEntries(tarPath).ToList();
+        Assert(caps.Count == 2 && caps[0] == "cobalt mountain sunrise" && caps[1] == "neon cyberpunk skyline",
+            $"Seek-only tar text enumeration mismatch: [{string.Join(" | ", caps)}]");
     }
 
     private static void WriteSyntheticSafeTensors(

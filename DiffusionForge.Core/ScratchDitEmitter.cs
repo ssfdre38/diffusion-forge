@@ -765,14 +765,19 @@ public static class ScratchDitEmitter
                         if self.tar_shards:
                             order = list(self.tar_shards)
                             py_rng.shuffle(order)
-                            for tp in order:
+                            for s_idx, tp in enumerate(order, 1):
+                                if s_idx == 1:
+                                    print(f"[Data] Streaming shard {s_idx}/{len(order)}: {tp.name}...", flush=True)
                                 shard_items = _read_tar_shard(tp)
+                                if s_idx == 1:
+                                    print(f"[Data] Loaded {len(shard_items):,} samples from {tp.name}.", flush=True)
                                 py_rng.shuffle(shard_items)
                                 for item in shard_items:
                                     buf.append(item)
                                     if len(buf) >= batch_size:
                                         yield buf[:batch_size]
                                         buf = buf[batch_size:]
+                                del shard_items
                         else:
                             order = list(self.raw_files)
                             py_rng.shuffle(order)
@@ -865,6 +870,11 @@ public static class ScratchDitEmitter
                 batch_stream = iter(loader.iter_batches(batch_size, seed=args.seed)) if loader is not None else None
 
                 emit_event({"event": "start", "phase": "vae", "params": model.count_parameters(), "total_steps": max_steps, "resolution": resolution})
+                log_every = 1 if device.type == "cpu" else max(1, args.log_every)
+                if device.type == "cpu":
+                    print(f"[Kernel] Device: CPU (no CUDA GPU) | VAE {model.count_parameters() / 1e6:.1f}M params | res={resolution}px | batch={batch_size} | logging every step.", flush=True)
+                else:
+                    print(f"[Kernel] Device: CUDA ({torch.cuda.get_device_name(0)}) | VAE {model.count_parameters() / 1e6:.1f}M params | res={resolution}px | batch={batch_size}", flush=True)
                 out_dir = Path(args.output_dir)
                 out_dir.mkdir(parents=True, exist_ok=True)
                 warmup = min(200, max(10, max_steps // 15))
@@ -872,7 +882,19 @@ public static class ScratchDitEmitter
                 model.train()
 
                 for step in range(1, max_steps + 1):
-                    x = torch.randn(batch_size, 3, resolution, resolution, device=device).clamp(-1.0, 1.0) if args.synthetic else torch.stack([tf(Image.open(io.BytesIO(b)).convert("RGB")) for b, _ in next(batch_stream)]).to(device)
+                    if args.synthetic:
+                        x = torch.randn(batch_size, 3, resolution, resolution, device=device).clamp(-1.0, 1.0)
+                    else:
+                        decoded = []
+                        while len(decoded) < batch_size:
+                            for b, _ in next(batch_stream):
+                                try:
+                                    decoded.append(tf(Image.open(io.BytesIO(b)).convert("RGB")))
+                                    if len(decoded) >= batch_size:
+                                        break
+                                except Exception:
+                                    continue
+                        x = torch.stack(decoded).to(device)
                     lr = cosine_lr(step - 1, max_steps, base_lr, warmup)
                     for pg in opt.param_groups:
                         pg["lr"] = lr
@@ -886,14 +908,26 @@ public static class ScratchDitEmitter
                     opt.step()
 
                     sp = save_grid(recon, out_dir / "samples" / f"vae_step_{step:06d}.png", pair_top=x) if (args.val_every > 0 and (step % args.val_every == 0 or step == max_steps)) else ""
-                    if step % max(1, args.log_every) == 0 or step == max_steps or sp:
+                    if step == 1 or step % log_every == 0 or step == max_steps or sp:
                         emit_event({"event": "step", "phase": "vae", "stage": 0, "step": step, "total_steps": max_steps, "loss": round(float(loss.item()), 5), "lr": lr, "steps_per_sec": round(step / max(1e-3, time.time() - t0), 2), "sample_image": sp})
 
                 model.eval()
                 with torch.no_grad():
                     stds = []
                     for _ in range(8):
-                        x = torch.randn(batch_size, 3, resolution, resolution, device=device).clamp(-1.0, 1.0) if args.synthetic else torch.stack([tf(Image.open(io.BytesIO(b)).convert("RGB")) for b, _ in next(batch_stream)]).to(device)
+                        if args.synthetic:
+                            x = torch.randn(batch_size, 3, resolution, resolution, device=device).clamp(-1.0, 1.0)
+                        else:
+                            decoded = []
+                            while len(decoded) < batch_size:
+                                for b, _ in next(batch_stream):
+                                    try:
+                                        decoded.append(tf(Image.open(io.BytesIO(b)).convert("RGB")))
+                                        if len(decoded) >= batch_size:
+                                            break
+                                    except Exception:
+                                        continue
+                            x = torch.stack(decoded).to(device)
                         mu, _ = model.encode_moments(x)
                         stds.append(float(mu.float().std().item()))
                     vae_cfg.scaling_factor = round(1.0 / max(0.05, sum(stds) / max(1, len(stds))), 6)
@@ -994,6 +1028,9 @@ public static class ScratchDitEmitter
                 batch_iter = _pt_iter() if (not is_cleanroom and not args.synthetic and pt_shards) else None
                 if rank == 0:
                     emit_event({"event": "start", "phase": "dit", "stage": args.stage, "params": model.count_parameters(), "total_steps": max_steps, "resolution": resolution})
+                    if device.type == "cpu":
+                        print(f"[Kernel] Device: CPU (no CUDA GPU) | DiT {model.count_parameters() / 1e6:.1f}M params | res={resolution}px | batch={batch_size}x{grad_accum} | logging every step.", flush=True)
+                dit_log_every = 1 if (not is_tpu and device.type == "cpu") else max(1, args.log_every)
 
                 model.train()
                 if text_enc is not None:
@@ -1013,11 +1050,20 @@ public static class ScratchDitEmitter
                             txt = torch.randn(batch_size, cfg.max_text_tokens, cfg.text_dim, device=device, dtype=param_dtype)
                             msk = torch.ones(batch_size, cfg.max_text_tokens, device=device, dtype=torch.bool)
                         elif is_cleanroom and vae is not None and text_enc is not None and tokenizer is not None and clean_stream is not None:
-                            batch = next(clean_stream)
-                            px = torch.stack([tf(Image.open(io.BytesIO(b)).convert("RGB")) for b, _ in batch]).to(device=device, dtype=torch.float32)
+                            px_list, cap_list = [], []
+                            while len(px_list) < batch_size:
+                                for b, c in next(clean_stream):
+                                    try:
+                                        px_list.append(tf(Image.open(io.BytesIO(b)).convert("RGB")))
+                                        cap_list.append(c)
+                                        if len(px_list) >= batch_size:
+                                            break
+                                    except Exception:
+                                        continue
+                            px = torch.stack(px_list).to(device=device, dtype=torch.float32)
                             with torch.no_grad():
                                 x0 = vae.encode(px, sample=True).to(dtype=param_dtype)
-                            ids, msk = tokenizer.encode_batch([c for _, c in batch], cfg.max_text_tokens)
+                            ids, msk = tokenizer.encode_batch(cap_list, cfg.max_text_tokens)
                             ids, msk = ids.to(device), msk.to(device)
                             txt = text_enc(ids, msk).to(dtype=param_dtype)
                         else:
@@ -1061,7 +1107,7 @@ public static class ScratchDitEmitter
                             lat_out = sample_rectified_flow(ema_model, (len(val_prompts[:4]), cfg.latent_channels, lat_side, lat_side), ve, cond_mask=vm.to(device))
                             sp = save_grid(vae.decode(lat_out.float()), out_dir / "samples" / f"dit_s{args.stage}_step_{step:06d}.png")
 
-                    if rank == 0 and (step % max(1, args.log_every) == 0 or step == max_steps or sp):
+                    if rank == 0 and (step == 1 or step % dit_log_every == 0 or step == max_steps or sp):
                         emit_event({"event": "step", "phase": "dit", "stage": args.stage, "step": step, "total_steps": max_steps, "loss": round(accum_loss, 5), "lr": lr, "steps_per_sec": round(step / max(1e-3, time.time() - t0), 2), "sample_image": sp})
 
                     if rank == 0 and args.save_every > 0 and step % args.save_every == 0:

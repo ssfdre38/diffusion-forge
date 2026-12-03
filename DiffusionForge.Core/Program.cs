@@ -251,7 +251,7 @@ public static class Program
     {
         if (args.Length < 1)
         {
-            Console.Error.WriteLine("Usage: diffusion-forge train <project_dir> [--phase all|vae|precache|dit] [--stage 1|2|3] [--synthetic] [--max-steps N] [--res N] [--batch-size N] [--raw-dir <dir>] [--val-prompt \"...\"] [--python <path>]");
+            Console.Error.WriteLine("Usage: diffusion-forge train <project_dir> [--phase all|vae|precache|dit] [--stage 1|2|3] [--synthetic] [--max-steps N] [--res N] [--batch-size N] [--shards-dir <dir>] [--raw-dir <dir>] [--val-prompt \"...\"] [--python <path>]");
             return 2;
         }
 
@@ -265,6 +265,7 @@ public static class Program
             MaxStepsOverride = GetIntArg(args, "--max-steps", 0),
             ResolutionOverride = GetIntArg(args, "--res", 0),
             BatchSizeOverride = GetIntArg(args, "--batch-size", 0),
+            ShardsDirOverride = GetStringArgOrNull(args, "--shards-dir"),
             RawImagesDirOverride = GetStringArgOrNull(args, "--raw-dir"),
             ValidationPrompt = GetStringArgOrNull(args, "--val-prompt"),
             PythonExecutable = GetStringArgOrNull(args, "--python")
