@@ -293,7 +293,9 @@ public static class TestRunner
         Assert(kernel.Contains("class HavenDiT"), "Missing HavenDiT in train_kernel.py");
         Assert(kernel.Contains("@@FORGE_JSON") && kernel.Contains("def save_grid("), "Missing live telemetry or RGB sample previews");
         Assert(kernel.Contains("param_dtype = torch.bfloat16 if is_tpu else torch.float32"), "CUDA master weights must stay FP32 for AdamW under autocast");
-        Assert(kernel.Contains("all_clean_items"), "Tokenizer must be trained across all captions before multi-chip sharding");
+        Assert(kernel.Contains("class StreamingSampleLoader") && !kernel.Contains("max_cache: int = 16384"),
+            "train_kernel.py must use unlimited constant-RAM StreamingSampleLoader with zero 16K cap");
+        Assert(kernel.Contains("all_clean_captions"), "Tokenizer must stream across all captions before multi-chip sharding");
         Assert(kernel.Contains("sample_rectified_flow") && kernel.Contains("not p.name.endswith(\"_text_ema.safetensors\")"), "Missing Rectified Flow sampler or _text_ema exclusion");
 
         var tpuBundle = ScratchDitEmitter.Emit(

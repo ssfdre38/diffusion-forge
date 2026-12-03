@@ -200,6 +200,8 @@ public static class ScratchDitEmitter
             import io
             import json
             import math
+            import os
+            import random
             import re
             import subprocess
             import tarfile
@@ -661,38 +663,129 @@ public static class ScratchDitEmitter
                 return x
 
 
-            # ==================== DATA & HELPER UTILITIES ====================
+            # ==================== UNLIMITED CONSTANT-RAM STREAMING LOADER ====================
 
-            def load_samples(shards_dir: str, raw_dir: str, max_cache: int = 16384) -> List[Tuple[bytes, str]]:
-                items: List[Tuple[bytes, str]] = []
-                if shards_dir and Path(shards_dir).exists():
-                    for tp in sorted(Path(shards_dir).glob("*.tar")):
-                        buckets = {}
-                        with tarfile.open(tp, "r") as tf:
-                            for m in tf.getmembers():
-                                if not m.isfile():
-                                    continue
-                                mp = Path(m.name)
-                                e = buckets.setdefault(mp.stem, {})
-                                data = tf.extractfile(m).read()
-                                if mp.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".bmp"}:
-                                    e["img"] = data
-                                elif mp.suffix.lower() == ".txt":
-                                    e["txt"] = data.decode("utf-8", errors="ignore").strip()
-                        for k in sorted(buckets.keys()):
-                            if "img" in buckets[k]:
-                                items.append((buckets[k]["img"], buckets[k].get("txt", "")))
-                                if len(items) >= max_cache:
-                                    return items
-                if not items and raw_dir and Path(raw_dir).exists():
-                    for p in sorted(Path(raw_dir).rglob("*")):
-                        if p.suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp", ".bmp"}:
+            _IMG_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+            _SKIP_DIRS = {"#recycle", "#snapshot", "@eadir", "$recycle.bin", "system volume information", ".zfs", ".trash-1000"}
+
+
+            def _read_tar_shard(tar_path: Path) -> List[Tuple[bytes, str]]:
+                buckets = {}
+                with tarfile.open(tar_path, "r") as tf:
+                    for m in tf.getmembers():
+                        if not m.isfile():
                             continue
-                        cap = p.with_suffix(".txt").read_text(encoding="utf-8", errors="ignore").strip() if p.with_suffix(".txt").exists() else p.stem.replace("_", " ").replace("-", " ")
-                        items.append((p.read_bytes(), cap))
-                        if len(items) >= max_cache:
-                            return items
-                return items
+                        mp = Path(m.name)
+                        ext = mp.suffix.lower()
+                        if ext not in _IMG_EXTS and ext != ".txt":
+                            continue
+                        f = tf.extractfile(m)
+                        if f is None:
+                            continue
+                        data = f.read()
+                        e = buckets.setdefault(mp.stem, {})
+                        if ext in _IMG_EXTS:
+                            e["img"] = data
+                        else:
+                            e["txt"] = data.decode("utf-8", errors="ignore").strip()
+                return [(buckets[k]["img"], buckets[k].get("txt", "")) for k in sorted(buckets.keys()) if "img" in buckets[k]]
+
+
+            class StreamingSampleLoader:
+                '''Streams unlimited datasets (10K to 10M+ images) in constant RAM:
+                1 .tar WebDataset shard at a time, or lazy on-demand raw file reads.'''
+
+                def __init__(self, shards_dir: str, raw_dir: str, rank: int = 0, world_size: int = 1):
+                    self.tar_shards: List[Path] = []
+                    self.raw_files: List[Path] = []
+                    if shards_dir and Path(shards_dir).exists():
+                        all_tars = sorted(Path(shards_dir).glob("*.tar"))
+                        self.all_tar_shards = all_tars
+                        self.tar_shards = all_tars[rank::max(1, world_size)] or all_tars
+                    else:
+                        self.all_tar_shards = []
+
+                    if not self.tar_shards and raw_dir and Path(raw_dir).exists():
+                        all_raw: List[Path] = []
+                        for dirpath, dirnames, filenames in os.walk(raw_dir):
+                            dirnames[:] = sorted(d for d in dirnames if d.lower() not in _SKIP_DIRS)
+                            for fn in sorted(filenames):
+                                p = Path(dirpath) / fn
+                                if p.suffix.lower() in _IMG_EXTS:
+                                    all_raw.append(p)
+                        self.all_raw_files = all_raw
+                        self.raw_files = all_raw[rank::max(1, world_size)] or all_raw
+                    else:
+                        self.all_raw_files = []
+
+                def has_data(self) -> bool:
+                    return bool(self.tar_shards or self.raw_files)
+
+                def iter_all_captions(self) -> Iterable[str]:
+                    if self.all_tar_shards:
+                        for tp in self.all_tar_shards:
+                            with tarfile.open(tp, "r") as tf:
+                                for m in tf.getmembers():
+                                    if m.isfile() and m.name.lower().endswith(".txt"):
+                                        f = tf.extractfile(m)
+                                        if f is not None:
+                                            yield f.read().decode("utf-8", errors="ignore").strip()
+                    else:
+                        for p in self.all_raw_files:
+                            tp = p.with_suffix(".txt")
+                            yield tp.read_text(encoding="utf-8", errors="ignore").strip() if tp.exists() else p.stem.replace("_", " ").replace("-", " ")
+
+                def sample_captions(self, count: int = 4) -> List[str]:
+                    caps: List[str] = []
+                    for c in self.iter_all_captions():
+                        if c:
+                            caps.append(c)
+                        if len(caps) >= count:
+                            break
+                    return caps
+
+                def iter_once(self) -> Iterable[Tuple[bytes, str]]:
+                    if self.tar_shards:
+                        for tp in self.tar_shards:
+                            for item in _read_tar_shard(tp):
+                                yield item
+                    else:
+                        for p in self.raw_files:
+                            try:
+                                tp = p.with_suffix(".txt")
+                                cap = tp.read_text(encoding="utf-8", errors="ignore").strip() if tp.exists() else p.stem.replace("_", " ").replace("-", " ")
+                                yield p.read_bytes(), cap
+                            except Exception:
+                                continue
+
+                def iter_batches(self, batch_size: int, seed: int = 42) -> Iterable[List[Tuple[bytes, str]]]:
+                    py_rng = random.Random(seed)
+                    buf: List[Tuple[bytes, str]] = []
+                    while True:
+                        if self.tar_shards:
+                            order = list(self.tar_shards)
+                            py_rng.shuffle(order)
+                            for tp in order:
+                                shard_items = _read_tar_shard(tp)
+                                py_rng.shuffle(shard_items)
+                                for item in shard_items:
+                                    buf.append(item)
+                                    if len(buf) >= batch_size:
+                                        yield buf[:batch_size]
+                                        buf = buf[batch_size:]
+                        else:
+                            order = list(self.raw_files)
+                            py_rng.shuffle(order)
+                            for p in order:
+                                try:
+                                    tp = p.with_suffix(".txt")
+                                    cap = tp.read_text(encoding="utf-8", errors="ignore").strip() if tp.exists() else p.stem.replace("_", " ").replace("-", " ")
+                                    buf.append((p.read_bytes(), cap))
+                                except Exception:
+                                    continue
+                                if len(buf) >= batch_size:
+                                    yield buf[:batch_size]
+                                    buf = buf[batch_size:]
 
 
             def sobel_edge_loss(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
@@ -766,20 +859,20 @@ public static class ScratchDitEmitter
                 model = CleanRoomVAE(vae_cfg).to(device)
                 opt = torch.optim.AdamW(model.parameters(), lr=base_lr, betas=(0.9, 0.99), weight_decay=1e-4)
                 tf = build_tf(resolution)
-                items = [] if args.synthetic else load_samples(args.shards_dir, args.raw_dir)
-                if not args.synthetic and not items:
+                loader = None if args.synthetic else StreamingSampleLoader(args.shards_dir, args.raw_dir)
+                if loader is not None and not loader.has_data():
                     raise RuntimeError("No training images found in --shards-dir or --raw-dir.")
+                batch_stream = iter(loader.iter_batches(batch_size, seed=args.seed)) if loader is not None else None
 
                 emit_event({"event": "start", "phase": "vae", "params": model.count_parameters(), "total_steps": max_steps, "resolution": resolution})
                 out_dir = Path(args.output_dir)
                 out_dir.mkdir(parents=True, exist_ok=True)
-                rng = torch.Generator().manual_seed(args.seed)
                 warmup = min(200, max(10, max_steps // 15))
                 t0 = time.time()
                 model.train()
 
                 for step in range(1, max_steps + 1):
-                    x = torch.randn(batch_size, 3, resolution, resolution, device=device).clamp(-1.0, 1.0) if args.synthetic else torch.stack([tf(Image.open(io.BytesIO(items[i][0])).convert("RGB")) for i in torch.randint(0, len(items), (batch_size,), generator=rng).tolist()]).to(device)
+                    x = torch.randn(batch_size, 3, resolution, resolution, device=device).clamp(-1.0, 1.0) if args.synthetic else torch.stack([tf(Image.open(io.BytesIO(b)).convert("RGB")) for b, _ in next(batch_stream)]).to(device)
                     lr = cosine_lr(step - 1, max_steps, base_lr, warmup)
                     for pg in opt.param_groups:
                         pg["lr"] = lr
@@ -799,8 +892,8 @@ public static class ScratchDitEmitter
                 model.eval()
                 with torch.no_grad():
                     stds = []
-                    for _ in range(min(8, max(1, len(items) // max(1, batch_size)))):
-                        x = torch.randn(batch_size, 3, resolution, resolution, device=device).clamp(-1.0, 1.0) if args.synthetic else torch.stack([tf(Image.open(io.BytesIO(items[i][0])).convert("RGB")) for i in torch.randint(0, len(items), (batch_size,), generator=rng).tolist()]).to(device)
+                    for _ in range(8):
+                        x = torch.randn(batch_size, 3, resolution, resolution, device=device).clamp(-1.0, 1.0) if args.synthetic else torch.stack([tf(Image.open(io.BytesIO(b)).convert("RGB")) for b, _ in next(batch_stream)]).to(device)
                         mu, _ = model.encode_moments(x)
                         stds.append(float(mu.float().std().item()))
                     vae_cfg.scaling_factor = round(1.0 / max(0.05, sum(stds) / max(1, len(stds))), 6)
@@ -840,23 +933,24 @@ public static class ScratchDitEmitter
                 ema_model.requires_grad_(False)
 
                 vae, text_enc, ema_text, tokenizer, text_cfg = None, None, None, None, None
-                clean_items, val_prompts = [], []
+                clean_stream, val_prompts = None, []
                 if is_cleanroom and not args.synthetic:
-                    all_clean_items = load_samples(args.shards_dir, args.raw_dir)
-                    if not all_clean_items:
+                    clean_loader = StreamingSampleLoader(args.shards_dir, args.raw_dir, rank=rank, world_size=world_size)
+                    if not clean_loader.has_data():
                         raise RuntimeError("No training images found in --shards-dir or --raw-dir.")
                     tok_path = out_dir / "tokenizer.json"
                     if tok_path.exists():
                         tokenizer = CleanRoomTokenizer.load(tok_path)
                     else:
-                        tokenizer = CleanRoomTokenizer.train_from_captions([c for _, c in all_clean_items], int(raw_cfg.get("cleanroom_vocab_size", {{p.CleanRoomVocabSize}})))
+                        all_clean_captions = clean_loader.iter_all_captions()
+                        tokenizer = CleanRoomTokenizer.train_from_captions(all_clean_captions, int(raw_cfg.get("cleanroom_vocab_size", {{p.CleanRoomVocabSize}})))
                         if rank == 0:
                             tmp_t = tok_path.with_suffix(".json.tmp")
                             tokenizer.save(tmp_t)
                             tmp_t.replace(tok_path)
                         if is_tpu:
                             xm.rendezvous("tokenizer_ready")
-                    clean_items = all_clean_items[rank::max(1, world_size)] or all_clean_items
+                    clean_stream = iter(clean_loader.iter_batches(batch_size, seed=args.seed + rank * 997))
 
                     vae_path = Path(args.vae_path) if args.vae_path else (out_dir / f"{model_name}_vae.safetensors")
                     if not vae_path.exists():
@@ -875,7 +969,7 @@ public static class ScratchDitEmitter
                             text_enc.load_state_dict(load_file(str(rtxt), device="cpu"), strict=False)
                     ema_text = copy.deepcopy(text_enc).eval()
                     ema_text.requires_grad_(False)
-                    val_prompts = [args.val_prompt] if args.val_prompt else [c for _, c in all_clean_items[:4]]
+                    val_prompts = [args.val_prompt] if args.val_prompt else clean_loader.sample_captions(4)
                     while len(val_prompts) < 4:
                         val_prompts.append(val_prompts[0] if val_prompts else "training sample")
 
@@ -918,12 +1012,12 @@ public static class ScratchDitEmitter
                             x0 = torch.randn(batch_size, cfg.latent_channels, lat_side, lat_side, device=device, dtype=param_dtype)
                             txt = torch.randn(batch_size, cfg.max_text_tokens, cfg.text_dim, device=device, dtype=param_dtype)
                             msk = torch.ones(batch_size, cfg.max_text_tokens, device=device, dtype=torch.bool)
-                        elif is_cleanroom and vae is not None and text_enc is not None and tokenizer is not None:
-                            idxs = torch.randint(0, len(clean_items), (batch_size,), generator=rng).tolist()
-                            px = torch.stack([tf(Image.open(io.BytesIO(clean_items[i][0])).convert("RGB")) for i in idxs]).to(device=device, dtype=torch.float32)
+                        elif is_cleanroom and vae is not None and text_enc is not None and tokenizer is not None and clean_stream is not None:
+                            batch = next(clean_stream)
+                            px = torch.stack([tf(Image.open(io.BytesIO(b)).convert("RGB")) for b, _ in batch]).to(device=device, dtype=torch.float32)
                             with torch.no_grad():
                                 x0 = vae.encode(px, sample=True).to(dtype=param_dtype)
-                            ids, msk = tokenizer.encode_batch([clean_items[i][1] for i in idxs], cfg.max_text_tokens)
+                            ids, msk = tokenizer.encode_batch([c for _, c in batch], cfg.max_text_tokens)
                             ids, msk = ids.to(device), msk.to(device)
                             txt = text_enc(ids, msk).to(dtype=param_dtype)
                         else:
@@ -1019,20 +1113,45 @@ public static class ScratchDitEmitter
                 te = (CLIPTextModel if raw_cfg.get("text_encoder_kind") == "ClipL" else T5EncoderModel).from_pretrained(raw_cfg["text_encoder_repo"]).eval().to(device=device, dtype=torch.bfloat16 if device.type == "cuda" else torch.float32)
                 shift, scale = float(getattr(vae.config, "shift_factor", 0.0) or 0.0), float(getattr(vae.config, "scaling_factor", 0.18215) or 0.18215)
 
-                items = load_samples(args.shards_dir, args.raw_dir)
+                loader = StreamingSampleLoader(args.shards_dir, args.raw_dir)
+                if not loader.has_data():
+                    raise RuntimeError("No training images found in --shards-dir or --raw-dir.")
                 bs = args.batch_size or 16
-                lats, txts, msks = [], [], []
-                for i in range(0, len(items), bs):
-                    chunk = items[i : i + bs]
-                    px = torch.stack([tf(Image.open(io.BytesIO(b)).convert("RGB")) for b, _ in chunk]).to(device=device, dtype=torch.float32)
-                    caps = [c for _, c in chunk]
+                shard_limit = 2048
+                lats, txts, msks, chunk = [], [], [], []
+                buffered, shard_idx = 0, 0
+                last_pt = out_dir / f"shard_res{res}_000000.pt"
+
+                def _flush_pt():
+                    nonlocal lats, txts, msks, buffered, shard_idx, last_pt
+                    if not lats:
+                        return
+                    last_pt = out_dir / f"shard_res{res}_{shard_idx:06d}.pt"
+                    torch.save({"latents": torch.cat(lats), "text_embeds": torch.cat(txts), "text_mask": torch.cat(msks), "resolution": res}, last_pt)
+                    lats, txts, msks, buffered = [], [], [], 0
+                    shard_idx += 1
+
+                def _encode_chunk(batch_chunk):
+                    nonlocal buffered
+                    px = torch.stack([tf(Image.open(io.BytesIO(b)).convert("RGB")) for b, _ in batch_chunk]).to(device=device, dtype=torch.float32)
+                    caps = [c for _, c in batch_chunk]
                     lats.append(((vae.encode(px).latent_dist.sample() - shift) * scale).to(torch.bfloat16).cpu())
                     tk = tok(caps, padding="max_length", truncation=True, max_length=int(raw_cfg.get("max_text_tokens", 128)), return_tensors="pt")
                     txts.append(te(input_ids=tk.input_ids.to(device), attention_mask=tk.attention_mask.to(device)).last_hidden_state.to(torch.bfloat16).cpu())
                     msks.append(tk.attention_mask.bool().cpu())
-                out_pt = out_dir / f"shard_res{res}.pt"
-                torch.save({"latents": torch.cat(lats), "text_embeds": torch.cat(txts), "text_mask": torch.cat(msks), "resolution": res}, out_pt)
-                emit_event({"event": "done", "phase": "precache", "checkpoint": str(out_pt.resolve())})
+                    buffered += len(batch_chunk)
+                    if buffered >= shard_limit:
+                        _flush_pt()
+
+                for item in loader.iter_once():
+                    chunk.append(item)
+                    if len(chunk) >= bs:
+                        _encode_chunk(chunk)
+                        chunk = []
+                if chunk:
+                    _encode_chunk(chunk)
+                _flush_pt()
+                emit_event({"event": "done", "phase": "precache", "checkpoint": str(last_pt.resolve())})
 
 
             @torch.no_grad()
