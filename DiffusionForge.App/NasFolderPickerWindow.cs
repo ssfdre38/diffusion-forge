@@ -14,7 +14,7 @@ namespace DiffusionForge.App;
 /// <summary>
 /// Zero-COM, 100% async dark WPF folder browser for mapped NAS shares (HKCU\Network) and UNC paths.
 /// Completely eliminates Windows Shell IFileOpenDialog elevated cross-process hangs (AppHangXProcB1)
-/// while showing mapped NAS drives like N: (\\nas.ash-forge.com\storage) directly even from elevated terminals.
+/// while showing mapped NAS drives like N: (\\nas\storage) directly even from elevated terminals.
 /// </summary>
 public sealed class NasFolderPickerWindow : Window
 {
