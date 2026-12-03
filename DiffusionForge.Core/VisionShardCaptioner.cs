@@ -26,7 +26,7 @@ public sealed record VisionCaptionOptions
     public int MaxTokens { get; init; } = 180;
     public int Concurrency { get; init; } = 1;
     public bool OverwriteExisting { get; init; } = false;
-    public int TimeoutSeconds { get; init; } = 180;
+    public int TimeoutSeconds { get; init; } = 300;
     public string ImageDetail { get; init; } = "low"; // 140 soft tokens on haven-server Gemma 4 SigLIP
 }
 
@@ -381,11 +381,25 @@ public static class VisionShardCaptioner
         CancellationToken ct)
     {
         string baseUrl = options.EndpointUrl.Trim().TrimEnd('/');
+        byte[] imgBytes = await File.ReadAllBytesAsync(imagePath, ct).ConfigureAwait(false);
+        string prompt = string.IsNullOrWhiteSpace(options.CustomPrompt)
+            ? GetPromptForStyle(options.Style)
+            : options.CustomPrompt.Trim();
+
+        // Ollama's OpenAI /v1/chat/completions ignores num_ctx and can allocate 128K-token (30+ GB) CPU compute buffers on VLMs like qwen2.5vl!
+        // Use Ollama's native /api/chat FIRST whenever talking to Ollama so num_ctx=4096 caps RAM cleanly (~1-2 GB instead of 37+ GB).
+        bool looksLikeOllama = baseUrl.Contains(":11434", StringComparison.OrdinalIgnoreCase) &&
+                               !baseUrl.EndsWith("/v1/chat/completions", StringComparison.OrdinalIgnoreCase);
+        if (looksLikeOllama)
+        {
+            string? ollamaNative = await TryRequestOllamaNativeVisionAsync(http, baseUrl, model, prompt, imgBytes, options, ct, throwOnError: true).ConfigureAwait(false);
+            if (ollamaNative is not null) return ollamaNative;
+        }
+
         string uri = baseUrl.EndsWith("/v1/chat/completions", StringComparison.OrdinalIgnoreCase)
             ? baseUrl
             : $"{baseUrl}/v1/chat/completions";
 
-        byte[] imgBytes = await File.ReadAllBytesAsync(imagePath, ct).ConfigureAwait(false);
         string mime = Path.GetExtension(imagePath).ToLowerInvariant() switch
         {
             ".jpg" or ".jpeg" => "image/jpeg",
@@ -394,9 +408,6 @@ public static class VisionShardCaptioner
             _ => "image/png"
         };
         string dataUri = $"data:{mime};base64,{Convert.ToBase64String(imgBytes)}";
-        string prompt = string.IsNullOrWhiteSpace(options.CustomPrompt)
-            ? GetPromptForStyle(options.Style)
-            : options.CustomPrompt.Trim();
 
         var payload = new
         {
@@ -424,10 +435,10 @@ public static class VisionShardCaptioner
         using var resp = await http.PostAsync(uri, body, ct).ConfigureAwait(false);
         string respText = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
 
-        // Fallback to native Ollama /api/chat if /v1/chat/completions rejects OpenAI multimodal fields on older Ollama builds
-        if (!resp.IsSuccessStatusCode && ((int)resp.StatusCode is 400 or 404 or 422) && !baseUrl.EndsWith("/v1/chat/completions", StringComparison.OrdinalIgnoreCase))
+        // Fallback to native Ollama /api/chat if a custom-port Ollama instance rejected OpenAI fields
+        if (!resp.IsSuccessStatusCode && ((int)resp.StatusCode is 400 or 404 or 422 or 500) && !baseUrl.EndsWith("/v1/chat/completions", StringComparison.OrdinalIgnoreCase))
         {
-            string? ollamaText = await TryRequestOllamaNativeVisionAsync(http, baseUrl, model, prompt, imgBytes, options, ct).ConfigureAwait(false);
+            string? ollamaText = await TryRequestOllamaNativeVisionAsync(http, baseUrl, model, prompt, imgBytes, options, ct, throwOnError: false).ConfigureAwait(false);
             if (ollamaText is not null) return ollamaText;
         }
 
@@ -456,35 +467,45 @@ public static class VisionShardCaptioner
         string prompt,
         byte[] imgBytes,
         VisionCaptionOptions options,
-        CancellationToken ct)
+        CancellationToken ct,
+        bool throwOnError)
     {
-        try
+        var payload = new
         {
-            var payload = new
+            model,
+            stream = false,
+            keep_alive = "5m",
+            options = new
             {
-                model,
-                stream = false,
-                options = new { temperature = 0.2, num_predict = Math.Clamp(options.MaxTokens, 32, 1024) },
-                messages = new object[]
-                {
-                    new { role = "system", content = ObjectiveSystemPrompt },
-                    new { role = "user", content = prompt, images = new[] { Convert.ToBase64String(imgBytes) } }
-                }
-            };
-            using var body = new StringContent(JsonSerializer.Serialize(payload), Utf8NoBom, "application/json");
-            using var resp = await http.PostAsync($"{baseUrl}/api/chat", body, ct).ConfigureAwait(false);
-            if (!resp.IsSuccessStatusCode) return null;
-            string txt = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-            using var doc = JsonDocument.Parse(txt);
-            if (doc.RootElement.TryGetProperty("message", out var msg) &&
-                msg.TryGetProperty("content", out var content) &&
-                content.GetString() is string reply)
+                num_ctx = 4096,
+                temperature = 0.2,
+                num_predict = Math.Clamp(options.MaxTokens, 32, 1024)
+            },
+            messages = new object[]
             {
-                return reply;
+                new { role = "system", content = ObjectiveSystemPrompt },
+                new { role = "user", content = prompt, images = new[] { Convert.ToBase64String(imgBytes) } }
             }
+        };
+
+        using var body = new StringContent(JsonSerializer.Serialize(payload), Utf8NoBom, "application/json");
+        using var resp = await http.PostAsync($"{baseUrl}/api/chat", body, ct).ConfigureAwait(false);
+        string txt = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        if (!resp.IsSuccessStatusCode)
+        {
+            if (throwOnError)
+                throw new HttpRequestException($"Ollama /api/chat HTTP {(int)resp.StatusCode}: {txt}");
+            return null;
         }
-        catch { }
-        return null;
+
+        using var doc = JsonDocument.Parse(txt);
+        if (doc.RootElement.TryGetProperty("message", out var msg) &&
+            msg.TryGetProperty("content", out var content) &&
+            content.GetString() is string reply)
+        {
+            return reply;
+        }
+        return string.Empty;
     }
 
     private static HttpClient CreateClient(string? apiKey, int timeoutSec, HttpMessageHandler? handler)
