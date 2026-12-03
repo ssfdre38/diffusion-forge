@@ -311,12 +311,24 @@ public static class TestRunner
             Assert(!rawBytes.Contains((byte)'\r'), $"{lfFile} must use pure Unix LF line endings (zero CR bytes)");
         }
 
-        // Cross-platform home & tilde path expansion
+        // Cross-platform home & tilde path expansion + Windows HKCU\Network NAS drive discovery
         string homeRoot = FoundryPaths.GetDefaultProjectsRoot();
         Assert(Path.IsPathRooted(homeRoot), $"Expected rooted default projects root, got '{homeRoot}'");
         string expandedTilde = FoundryPaths.ExpandPath("~/my_model");
         Assert(Path.IsPathRooted(expandedTilde) && expandedTilde.EndsWith("my_model", StringComparison.Ordinal),
             $"Tilde expansion failed: '{expandedTilde}'");
+
+        var mappedDrives = FoundryPaths.EnumerateWindowsMappedNetworkDrives();
+        foreach (var (letter, remote) in mappedDrives)
+        {
+            Assert(letter.Length == 1 && !string.IsNullOrWhiteSpace(remote), $"Invalid mapped drive entry: {letter} -> {remote}");
+            if (!Directory.Exists($"{letter}:\\"))
+            {
+                string resolved = FoundryPaths.ExpandPath($"{letter}:\\datasets");
+                Assert(resolved.StartsWith(remote, StringComparison.OrdinalIgnoreCase),
+                    $"Expected unmounted elevated drive {letter}:\\datasets to translate to UNC {remote}, got '{resolved}'");
+            }
+        }
     }
 
     private static void TestTelemetryParser()

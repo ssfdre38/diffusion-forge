@@ -236,10 +236,63 @@ public partial class MainWindow : Window
     {
         try
         {
-            Directory.CreateDirectory(path);
-            Process.Start(new ProcessStartInfo("explorer.exe", path) { UseShellExecute = true });
+            string resolved = FoundryPaths.ExpandPath(path);
+            Directory.CreateDirectory(resolved);
+            Process.Start(new ProcessStartInfo("explorer.exe", resolved) { UseShellExecute = true });
         }
         catch { }
+    }
+
+    /// <summary>
+    /// Creates an OpenFolderDialog pre-populated with all persistent Windows mapped NAS / network shares
+    /// (from HKCU\Network) in CustomPlaces so NAS drives are directly browsable even in an elevated terminal session.
+    /// </summary>
+    private static OpenFolderDialog CreateFolderDialog(string title, string? currentPath = null)
+    {
+        var dlg = new OpenFolderDialog { Title = title };
+        if (!string.IsNullOrWhiteSpace(currentPath))
+        {
+            try
+            {
+                string resolved = FoundryPaths.ExpandPath(currentPath);
+                if (Directory.Exists(resolved)) dlg.InitialDirectory = resolved;
+            }
+            catch { }
+        }
+
+        foreach (var (_, remotePath) in FoundryPaths.EnumerateWindowsMappedNetworkDrives())
+        {
+            try
+            {
+                dlg.CustomPlaces.Add(new FileDialogCustomPlace(remotePath));
+            }
+            catch { }
+        }
+        return dlg;
+    }
+
+    private static OpenFileDialog CreateFileDialog(string title, string filter, string? currentDir = null)
+    {
+        var dlg = new OpenFileDialog { Title = title, Filter = filter };
+        if (!string.IsNullOrWhiteSpace(currentDir))
+        {
+            try
+            {
+                string resolved = FoundryPaths.ExpandPath(currentDir);
+                if (Directory.Exists(resolved)) dlg.InitialDirectory = resolved;
+            }
+            catch { }
+        }
+
+        foreach (var (_, remotePath) in FoundryPaths.EnumerateWindowsMappedNetworkDrives())
+        {
+            try
+            {
+                dlg.CustomPlaces.Add(new FileDialogCustomPlace(remotePath));
+            }
+            catch { }
+        }
+        return dlg;
     }
 
     private void OpenProjectFolder_Click(object sender, RoutedEventArgs e)
@@ -326,7 +379,7 @@ public partial class MainWindow : Window
 
     private void BrowseProjectDir_Click(object sender, RoutedEventArgs e)
     {
-        var dlg = new OpenFolderDialog { Title = "Select Directory for Your Brand-New Model Project" };
+        var dlg = CreateFolderDialog("Select Directory for Your Brand-New Model Project", ProjectDirBox.Text);
         if (dlg.ShowDialog() == true)
         {
             ProjectDirBox.Text = dlg.FolderName;
@@ -336,7 +389,7 @@ public partial class MainWindow : Window
 
     private void OpenProject_Click(object sender, RoutedEventArgs e)
     {
-        var dlg = new OpenFolderDialog { Title = "Open Existing Diffusion Forge Model Project" };
+        var dlg = CreateFolderDialog("Open Existing Diffusion Forge Model Project", ProjectDirBox.Text);
         if (dlg.ShowDialog() == true)
         {
             LoadProjectFromDir(dlg.FolderName);
@@ -487,7 +540,7 @@ public partial class MainWindow : Window
 
     private void BrowseRawImages_Click(object sender, RoutedEventArgs e)
     {
-        var dlg = new OpenFolderDialog { Title = "Select Raw Training Images Folder" };
+        var dlg = CreateFolderDialog("Select Raw Training Images Folder (Local or NAS)", RawImagesDirBox.Text);
         if (dlg.ShowDialog() == true)
         {
             RawImagesDirBox.Text = dlg.FolderName;
@@ -497,7 +550,7 @@ public partial class MainWindow : Window
 
     private void BrowseShardsDir_Click(object sender, RoutedEventArgs e)
     {
-        var dlg = new OpenFolderDialog { Title = "Select Output Shards Folder" };
+        var dlg = CreateFolderDialog("Select Output Shards Folder (Local or NAS)", ShardsDirBox.Text);
         if (dlg.ShowDialog() == true) ShardsDirBox.Text = dlg.FolderName;
     }
 
@@ -509,7 +562,10 @@ public partial class MainWindow : Window
 
         _datasetThumbs.Clear();
         ThumbEmptyHint.Visibility = Visibility.Visible;
-        if (!Directory.Exists(dir)) return;
+        if (string.IsNullOrWhiteSpace(dir)) return;
+        string resolvedDir = FoundryPaths.ExpandPath(dir);
+        if (!Directory.Exists(resolvedDir)) return;
+        dir = resolvedDir;
 
         try
         {
@@ -545,7 +601,8 @@ public partial class MainWindow : Window
 
     private async void FallbackCaptions_Click(object sender, RoutedEventArgs e)
     {
-        string rawDir = RawImagesDirBox.Text.Trim();
+        string rawInput = RawImagesDirBox.Text.Trim();
+        string rawDir = string.IsNullOrWhiteSpace(rawInput) ? "" : FoundryPaths.ExpandPath(rawInput);
         if (string.IsNullOrWhiteSpace(rawDir) || !Directory.Exists(rawDir))
         {
             ImagesLogBox.Text = "Select an existing Raw Training Images Folder first.";
@@ -567,7 +624,8 @@ public partial class MainWindow : Window
     {
         try
         {
-            string rawDir = RawImagesDirBox.Text.Trim();
+            string rawInput = RawImagesDirBox.Text.Trim();
+            string rawDir = string.IsNullOrWhiteSpace(rawInput) ? "" : FoundryPaths.ExpandPath(rawInput);
             if (string.IsNullOrWhiteSpace(rawDir) || !Directory.Exists(rawDir))
             {
                 ImagesLogBox.Text = "Select an existing Raw Training Images Folder first.";
@@ -643,7 +701,7 @@ public partial class MainWindow : Window
 
     private async void TestCaptionImage_Click(object sender, RoutedEventArgs e)
     {
-        var dlg = new OpenFileDialog { Filter = "Images (*.png;*.jpg;*.jpeg;*.webp;*.bmp)|*.png;*.jpg;*.jpeg;*.webp;*.bmp" };
+        var dlg = CreateFileDialog("Select Test Image to Caption", "Images (*.png;*.jpg;*.jpeg;*.webp;*.bmp)|*.png;*.jpg;*.jpeg;*.webp;*.bmp", RawImagesDirBox.Text);
         if (dlg.ShowDialog() != true) return;
         try
         {
@@ -661,7 +719,8 @@ public partial class MainWindow : Window
 
     private async void RunCaptionDir_Click(object sender, RoutedEventArgs e)
     {
-        string rawDir = RawImagesDirBox.Text.Trim();
+        string rawInput = RawImagesDirBox.Text.Trim();
+        string rawDir = string.IsNullOrWhiteSpace(rawInput) ? "" : FoundryPaths.ExpandPath(rawInput);
         if (string.IsNullOrWhiteSpace(rawDir) || !Directory.Exists(rawDir))
         {
             ImagesLogBox.Text = "Select an existing Raw Training Images Folder first.";
@@ -867,11 +926,10 @@ public partial class MainWindow : Window
 
     private void BrowseGenBundle_Click(object sender, RoutedEventArgs e)
     {
-        var dlg = new OpenFileDialog
-        {
-            Title = "Select a Clean-Room HavenBundle or DiT SafeTensors Checkpoint",
-            Filter = "SafeTensors Models (*.safetensors)|*.safetensors"
-        };
+        var dlg = CreateFileDialog(
+            "Select a Clean-Room HavenBundle or DiT SafeTensors Checkpoint",
+            "SafeTensors Models (*.safetensors)|*.safetensors",
+            Path.Combine(ProjectDirBox.Text.Trim(), "out"));
         if (dlg.ShowDialog() != true) return;
 
         var list = (GenCheckpointBox.ItemsSource as IEnumerable<string>)?.ToList() ?? new List<string> { "(Auto — Latest Trained DiT)" };
@@ -1101,7 +1159,7 @@ public partial class MainWindow : Window
 
     private void InspectModelFile_Click(object sender, RoutedEventArgs e)
     {
-        var dlg = new OpenFileDialog { Filter = "Model Files (*.safetensors;*.gguf)|*.safetensors;*.gguf" };
+        var dlg = CreateFileDialog("Inspect Model File (SafeTensors or GGUF)", "Model Files (*.safetensors;*.gguf)|*.safetensors;*.gguf", Path.Combine(ProjectDirBox.Text.Trim(), "out"));
         if (dlg.ShowDialog() == true) InspectModelPath(dlg.FileName);
     }
 

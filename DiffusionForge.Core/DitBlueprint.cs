@@ -405,19 +405,21 @@ public static class DitBlueprint
 
     public static void SaveProject(string projectDir, ScratchDitProfile profile)
     {
-        Directory.CreateDirectory(projectDir);
-        string path = Path.Combine(projectDir, "project.json");
-        File.WriteAllText(path, JsonSerializer.Serialize(profile, JsonOpts));
+        string dir = FoundryPaths.ExpandPath(projectDir);
+        Directory.CreateDirectory(dir);
+        string path = Path.Combine(dir, "project.json");
+        File.WriteAllText(path, JsonSerializer.Serialize(profile with { ProjectDir = dir }, JsonOpts));
     }
 
     public static ScratchDitProfile LoadProject(string projectDir)
     {
-        string path = Path.Combine(projectDir, "project.json");
+        string dir = FoundryPaths.ExpandPath(projectDir);
+        string path = Path.Combine(dir, "project.json");
         if (!File.Exists(path))
-            throw new FileNotFoundException($"No Diffusion Forge project.json found in: {projectDir}");
+            throw new FileNotFoundException($"No Diffusion Forge project.json found in: {dir}");
         var loaded = JsonSerializer.Deserialize<ScratchDitProfile>(File.ReadAllText(path), JsonOpts)
-                     ?? throw new InvalidDataException($"Could not parse project.json in {projectDir}");
-        return loaded with { ProjectDir = Path.GetFullPath(projectDir) };
+                     ?? throw new InvalidDataException($"Could not parse project.json in {dir}");
+        return loaded with { ProjectDir = dir };
     }
 
     /// <summary>Formats a concise human-readable architecture & budget summary.</summary>

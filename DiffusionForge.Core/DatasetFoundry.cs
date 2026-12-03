@@ -340,8 +340,8 @@ public static class DatasetFoundry
         CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(options);
-        string inDir = Path.GetFullPath(options.InputDirectory);
-        string outDir = Path.GetFullPath(options.OutputShardsDirectory);
+        string inDir = FoundryPaths.ExpandPath(options.InputDirectory);
+        string outDir = FoundryPaths.ExpandPath(options.OutputShardsDirectory);
         if (!Directory.Exists(inDir))
             throw new DirectoryNotFoundException($"Input dataset directory not found: {inDir}");
 
@@ -542,7 +542,7 @@ public static class DatasetFoundry
         bool overwriteExisting = false,
         CancellationToken ct = default)
     {
-        string dir = Path.GetFullPath(directory);
+        string dir = FoundryPaths.ExpandPath(directory);
         if (!Directory.Exists(dir)) throw new DirectoryNotFoundException($"Directory not found: {dir}");
 
         string[] images = Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories)

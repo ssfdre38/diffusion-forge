@@ -183,7 +183,7 @@ public static class VisionShardCaptioner
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(imagePath);
         ArgumentNullException.ThrowIfNull(options);
-        string full = Path.GetFullPath(imagePath);
+        string full = FoundryPaths.ExpandPath(imagePath);
         if (!File.Exists(full)) throw new FileNotFoundException($"Image not found: {full}");
 
         string model = await ResolveModelAsync(options, ct, httpHandler).ConfigureAwait(false);
@@ -215,7 +215,7 @@ public static class VisionShardCaptioner
         CancellationToken ct = default,
         HttpMessageHandler? httpHandler = null)
     {
-        string dir = Path.GetFullPath(directory);
+        string dir = FoundryPaths.ExpandPath(directory);
         if (!Directory.Exists(dir)) throw new DirectoryNotFoundException($"Directory not found: {dir}");
 
         string model = await ResolveModelAsync(options, ct, httpHandler).ConfigureAwait(false);

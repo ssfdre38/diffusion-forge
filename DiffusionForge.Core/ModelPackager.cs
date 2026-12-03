@@ -57,21 +57,21 @@ public static class ModelPackager
         CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(options);
-        string dir = Path.GetFullPath(options.ProjectDirectory);
+        string dir = FoundryPaths.ExpandPath(options.ProjectDirectory);
         string outDir = Path.Combine(dir, "out");
         var profile = DitBlueprint.LoadProject(dir);
 
         string ditPath = !string.IsNullOrWhiteSpace(options.DitCheckpointPath)
-            ? Path.GetFullPath(options.DitCheckpointPath)
+            ? FoundryPaths.ExpandPath(options.DitCheckpointPath)
             : FindNewest(outDir, "_ema.safetensors", exclude: "_text_ema.safetensors")
               ?? throw new FileNotFoundException($"No trained HavenDiT *_ema.safetensors found in {outDir}.");
 
         string? vaePath = !string.IsNullOrWhiteSpace(options.VaeCheckpointPath)
-            ? Path.GetFullPath(options.VaeCheckpointPath)
+            ? FoundryPaths.ExpandPath(options.VaeCheckpointPath)
             : FindNewest(outDir, "_vae.safetensors");
 
         string? textPath = !string.IsNullOrWhiteSpace(options.TextEncoderCheckpointPath)
-            ? Path.GetFullPath(options.TextEncoderCheckpointPath)
+            ? FoundryPaths.ExpandPath(options.TextEncoderCheckpointPath)
             : FindNewest(outDir, "_text_ema.safetensors");
 
         string tokPath = Path.Combine(outDir, "tokenizer.json");
@@ -165,7 +165,7 @@ public static class ModelPackager
         BinaryPrimitives.WriteUInt64LittleEndian(lenPrefix, (ulong)headerBytes.Length);
 
         // Pass 2: stream 1 tensor at a time directly to output file
-        string outStPath = Path.GetFullPath(options.OutputSafeTensorsPath);
+        string outStPath = FoundryPaths.ExpandPath(options.OutputSafeTensorsPath);
         string? parentDir = Path.GetDirectoryName(outStPath);
         if (!string.IsNullOrEmpty(parentDir)) Directory.CreateDirectory(parentDir);
 

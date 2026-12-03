@@ -277,17 +277,17 @@ public static class FoundryRuntime
         CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(options);
-        string dir = Path.GetFullPath(options.ProjectDirectory);
+        string dir = FoundryPaths.ExpandPath(options.ProjectDirectory);
         var profile = DitBlueprint.LoadProject(dir);
 
         string py = ResolvePythonExecutable(dir, options.PythonExecutable)
                     ?? throw new InvalidOperationException("Python not found. Run 'doctor' or create a project .venv first.");
 
         string phase = options.Phase.Trim().ToLowerInvariant();
-        string shardsDir = string.IsNullOrWhiteSpace(options.ShardsDirOverride) ? Path.Combine(dir, "shards") : Path.GetFullPath(options.ShardsDirOverride);
+        string shardsDir = string.IsNullOrWhiteSpace(options.ShardsDirOverride) ? Path.Combine(dir, "shards") : FoundryPaths.ExpandPath(options.ShardsDirOverride);
         string rawDir = !string.IsNullOrWhiteSpace(options.RawImagesDirOverride)
-            ? Path.GetFullPath(options.RawImagesDirOverride)
-            : (string.IsNullOrWhiteSpace(profile.RawImagesDir) ? "" : Path.GetFullPath(profile.RawImagesDir));
+            ? FoundryPaths.ExpandPath(options.RawImagesDirOverride)
+            : (string.IsNullOrWhiteSpace(profile.RawImagesDir) ? "" : FoundryPaths.ExpandPath(profile.RawImagesDir));
 
         // Native C# Clean-Room Tokenizer pre-build (Zero Python!) before GPU/TPU backprop starts
         if (profile.Mode == FoundryMode.CleanRoomScratch && !options.SyntheticSmokeTest)
@@ -382,14 +382,15 @@ public static class FoundryRuntime
         CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(options);
-        string targetPath = Path.GetFullPath(options.ProjectDirectory);
+        string targetPath = FoundryPaths.ExpandPath(options.ProjectDirectory);
+        string? ckptPath = string.IsNullOrWhiteSpace(options.DitCheckpointPath) ? null : FoundryPaths.ExpandPath(options.DitCheckpointPath);
 
         // Allow passing a standalone HavenBundle .safetensors directly (ZERO project.json & ZERO Python!)
         bool directFileBundle = File.Exists(targetPath) && targetPath.EndsWith(".safetensors", StringComparison.OrdinalIgnoreCase);
-        bool explicitBundle = !string.IsNullOrWhiteSpace(options.DitCheckpointPath) &&
-                              File.Exists(options.DitCheckpointPath) &&
-                              (options.DitCheckpointPath.EndsWith("_bundle.safetensors", StringComparison.OrdinalIgnoreCase) ||
-                               CheckpointInspector.Inspect(options.DitCheckpointPath).DetectedArchitecture == DiffusionArch.HavenBundle);
+        bool explicitBundle = ckptPath is not null &&
+                              File.Exists(ckptPath) &&
+                              (ckptPath.EndsWith("_bundle.safetensors", StringComparison.OrdinalIgnoreCase) ||
+                               CheckpointInspector.Inspect(ckptPath).DetectedArchitecture == DiffusionArch.HavenBundle);
 
         if (directFileBundle || explicitBundle)
         {

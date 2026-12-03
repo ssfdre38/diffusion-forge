@@ -141,10 +141,10 @@ public static class NativeImageGenerator
         string? ditCheckpointPath = null,
         IProgress<string>? log = null)
     {
-        string rawInput = Path.GetFullPath(projectDirectoryOrBundle);
+        string rawInput = FoundryPaths.ExpandPath(projectDirectoryOrBundle);
         string? selectedPath = string.IsNullOrWhiteSpace(ditCheckpointPath)
             ? null
-            : Path.GetFullPath(ditCheckpointPath);
+            : FoundryPaths.ExpandPath(ditCheckpointPath);
 
         string projDir;
         if (File.Exists(rawInput) && rawInput.EndsWith(".safetensors", StringComparison.OrdinalIgnoreCase))
