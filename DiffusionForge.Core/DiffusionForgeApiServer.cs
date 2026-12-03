@@ -292,6 +292,7 @@ public sealed class DiffusionForgeApiServer : IAsyncDisposable
                         "GET  /v1/forge/blueprint?mode=clean-room&preset=micro&backend=local",
                         "GET  /v1/forge/doctor",
                         "POST /v1/forge/init",
+                        "POST /v1/forge/caption",
                         "POST /v1/forge/curate",
                         "POST /v1/forge/tokenize",
                         "POST /v1/forge/train",
@@ -346,6 +347,11 @@ public sealed class DiffusionForgeApiServer : IAsyncDisposable
                 if (method == "POST" && path == "/v1/forge/init")
                 {
                     await HandleForgeInitAsync(req, resp).ConfigureAwait(false);
+                    return;
+                }
+                if (method == "POST" && path == "/v1/forge/caption")
+                {
+                    await HandleForgeCaptionAsync(req, resp).ConfigureAwait(false);
                     return;
                 }
                 if (method == "POST" && path == "/v1/forge/tokenize")
@@ -627,6 +633,68 @@ public sealed class DiffusionForgeApiServer : IAsyncDisposable
         var tok = CleanRoomTokenizer.TrainFromDataset(shardsDir, rawDir, vocabSize);
         tok.Save(outPath);
         await WriteJsonAsync(resp, 200, new { output_path = outPath, vocab_size = tok.Vocab.Count }).ConfigureAwait(false);
+    }
+
+    private async Task HandleForgeCaptionAsync(HttpListenerRequest req, HttpListenerResponse resp)
+    {
+        using var doc = await ReadJsonBodyAsync(req, CancellationToken.None).ConfigureAwait(false);
+        var r = doc.RootElement;
+        string rawDir = ResolvePathInsideRoot(GetJsonString(r, "input_dir", ""));
+        string backend = GetJsonString(r, "backend", "wd14").Trim().ToLowerInvariant();
+        bool overwrite = GetJsonBool(r, "overwrite", false);
+
+        if (backend is "filenames" or "fallback")
+        {
+            var job = StartBackgroundJob("caption", async (_, ct) =>
+            {
+                var (written, skipped) = await DatasetFoundry.GenerateFallbackCaptionsAsync(rawDir, overwrite, ct).ConfigureAwait(false);
+                return new { backend = "filenames", directory = rawDir, written, skipped };
+            });
+            await WriteJsonAsync(resp, 202, job.ToDto()).ConfigureAwait(false);
+            return;
+        }
+
+        if (backend is "wd14" or "onnx")
+        {
+            var wdOpts = new Wd14TaggerOptions
+            {
+                ModelId = Wd14OnnxTagger.ResolveModelId(GetJsonString(r, "model", "swinv2")),
+                GeneralThreshold = GetJsonDouble(r, "threshold", 0.35),
+                CharacterThreshold = GetJsonDouble(r, "char_threshold", 0.75),
+                MaxTags = GetJsonInt(r, "max_tags", 45),
+                IncludeRating = GetJsonBool(r, "include_rating", false),
+                TriggerWord = GetJsonStringOrNull(r, "trigger"),
+                ExcludeTags = GetJsonStringOrNull(r, "exclude_tags"),
+                OverwriteExisting = overwrite,
+                MaxImages = GetJsonInt(r, "max_images", 0)
+            };
+
+            var job = StartBackgroundJob("caption", async (j, ct) =>
+            {
+                var prog = new Progress<string>(j.AppendLog);
+                return await Wd14OnnxTagger.TagDirectoryAsync(rawDir, wdOpts, prog, ct).ConfigureAwait(false);
+            });
+            await WriteJsonAsync(resp, 202, job.ToDto()).ConfigureAwait(false);
+            return;
+        }
+
+        var vlmOpts = new VisionCaptionOptions
+        {
+            EndpointUrl = GetJsonString(r, "endpoint", "http://127.0.0.1:11434"),
+            ModelName = GetJsonString(r, "model", "auto"),
+            Style = GetJsonString(r, "style", "dense").Equals("tags", StringComparison.OrdinalIgnoreCase)
+                ? FoundryCaptionStyle.ShortTags
+                : FoundryCaptionStyle.DenseProse,
+            Concurrency = GetJsonInt(r, "concurrency", 1),
+            OverwriteExisting = overwrite
+        };
+
+        var vlmJob = StartBackgroundJob("caption", async (j, ct) =>
+        {
+            var prog = new Progress<string>(j.AppendLog);
+            return await VisionShardCaptioner.CaptionDirectoryAsync(rawDir, vlmOpts, prog, ct).ConfigureAwait(false);
+        });
+        await WriteJsonAsync(resp, 202, vlmJob.ToDto()).ConfigureAwait(false);
     }
 
     private async Task HandleForgeCurateAsync(HttpListenerRequest req, HttpListenerResponse resp)

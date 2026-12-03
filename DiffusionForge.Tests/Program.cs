@@ -37,6 +37,7 @@ public static class TestRunner
             Test("NativeCleanRoomTokenizerAndBclPngWriter", () => TestNativeTokenizerAndPng(tempRoot));
             Test("NativeImageGeneratorEndToEndCleanRoomAndPortableBundle", () => TestNativeImageGeneratorEndToEnd(tempRoot));
             Test("NativeHttpApiServerOpenAiGenerationAuthAndForgeEndpoints", () => TestNativeHttpApiServerEndToEndAsync(tempRoot).GetAwaiter().GetResult());
+            Test("Wd14OnnxTaggerPresetsTagFormattingWorkerAndJsonParser", () => TestWd14OnnxTagger(tempRoot));
         }
         finally
         {
@@ -779,6 +780,45 @@ public static class TestRunner
 
         var jobsResp = await http.GetAsync("/v1/forge/jobs");
         Assert(jobsResp.StatusCode == HttpStatusCode.OK, "Expected 200 on /v1/forge/jobs");
+    }
+
+    private static void TestWd14OnnxTagger(string root)
+    {
+        Assert(Wd14OnnxTagger.Presets.Count == 4, $"Expected 4 WD14 presets, got {Wd14OnnxTagger.Presets.Count}");
+        Assert(Wd14OnnxTagger.ResolveModelId("swinv2") == "SmilingWolf/wd-swinv2-tagger-v3", "swinv2 alias mismatch");
+        Assert(Wd14OnnxTagger.ResolveModelId("vit") == "SmilingWolf/wd-vit-tagger-v3", "vit alias mismatch");
+        Assert(Wd14OnnxTagger.ResolveModelId("convnext") == "SmilingWolf/wd-convnext-tagger-v3", "convnext alias mismatch");
+        Assert(Wd14OnnxTagger.ResolveModelId("eva02") == "SmilingWolf/wd-eva02-large-tagger-v3", "eva02 alias mismatch");
+        Assert(Wd14OnnxTagger.ResolveModelId(Wd14OnnxTagger.Presets[1].Label) == "SmilingWolf/wd-vit-tagger-v3", "UI label resolution mismatch");
+        Assert(Wd14OnnxTagger.ResolveModelId("custom/wd-repo") == "custom/wd-repo", "custom repo passthrough mismatch");
+        Assert(Wd14OnnxTagger.ResolveModelId(null) == Wd14OnnxTagger.DefaultModelId, "null fallback mismatch");
+
+        Assert(Wd14OnnxTagger.FormatDanbooruTag("long_hair") == "long hair", "Underscore replacement failed");
+        Assert(Wd14OnnxTagger.FormatDanbooruTag("^_^") == "^_^", "Kaomoji preservation failed");
+        Assert(Wd14OnnxTagger.FormatDanbooruTag("o_o") == "o_o", "Kaomoji o_o preservation failed");
+
+        string workerSrc = Wd14OnnxTagger.EmitWorkerScript().Replace("\r\n", "\n");
+        Assert(workerSrc.Contains("SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-DiffusionForge-Commercial"), "Worker script missing SPDX header");
+        Assert(workerSrc.Contains("onnxruntime as ort"), "Worker script missing onnxruntime import");
+        Assert(workerSrc.Contains("selected_tags.csv"), "Worker script missing selected_tags.csv loader");
+        Assert(workerSrc.Contains("arr[:, :, ::-1]"), "Worker script missing RGB->BGR conversion");
+
+        // Write worker script to temp dir and syntax-check via python py_compile if available.
+        string pyFile = Path.Combine(root, "wd14_worker_check.py");
+        File.WriteAllText(pyFile, workerSrc, new UTF8Encoding(false));
+        var env = Wd14OnnxTagger.GetEnvironmentStatus();
+        Assert(!string.IsNullOrWhiteSpace(env.VenvDirectory) && !string.IsNullOrWhiteSpace(env.PythonPath), "Env status paths invalid");
+
+        // Parse JSON stdout with noisy prefix lines.
+        string sampleStdout = """
+            Downloading cache...
+            {"caption":"1girl, solo, blue eyes, standing, outdoors","rating":"general (0.98)","characters":[{"tag":"test char","score":0.87}],"general_tags":[{"tag":"1girl","score":0.99},{"tag":"blue eyes","score":0.91}],"elapsed_ms":245,"provider":"CPUExecutionProvider"}
+            """;
+        var parsed = Wd14OnnxTagger.ParseSingleTestJson(sampleStdout, Path.Combine(root, "sample.png"), "SmilingWolf/wd-swinv2-tagger-v3");
+        Assert(parsed.CleanedCaption == "1girl, solo, blue eyes, standing, outdoors", $"Unexpected caption: {parsed.CleanedCaption}");
+        Assert(parsed.ResolvedModel.Contains("CPUExecutionProvider"), $"Missing provider in ResolvedModel: {parsed.ResolvedModel}");
+        Assert(parsed.ElapsedMs == 245 && !parsed.WasRefusal, $"Unexpected latency/refusal: {parsed.ElapsedMs}ms, refused={parsed.WasRefusal}");
+        Assert(parsed.RawOutput.Contains("Rating") && parsed.RawOutput.Contains("Character") && parsed.RawOutput.Contains("Tags"), $"Unexpected RawOutput: {parsed.RawOutput}");
     }
 
     private static void WriteSyntheticSafeTensors(

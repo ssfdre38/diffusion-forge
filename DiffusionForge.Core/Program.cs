@@ -151,7 +151,7 @@ public static class Program
         string? testImage = GetStringArgOrNull(args, "--test-image");
         if (args.Length < 1 && testImage is null)
         {
-            Console.Error.WriteLine("Usage: diffusion-forge caption <dir> [--fallback-from-filenames] [--endpoint http://127.0.0.1:11436] [--model auto] [--style dense|tags] [--concurrency 1] [--overwrite] [--test-image path]");
+            Console.Error.WriteLine("Usage: diffusion-forge caption <dir> [--backend wd14|vlm] [--fallback-from-filenames] [--endpoint http://127.0.0.1:11434] [--model swinv2|vit|convnext|eva02|auto] [--threshold 0.35] [--char-threshold 0.75] [--max-tags 45] [--include-rating] [--trigger \"...\"] [--exclude-tags \"...\"] [--max-images N] [--style dense|tags] [--concurrency 1] [--overwrite] [--test-image path]");
             return 2;
         }
 
@@ -162,9 +162,42 @@ public static class Program
             return 0;
         }
 
+        string backend = GetStringArg(args, "--backend", HasFlag(args, "--wd14") ? "wd14" : "vlm");
+        if (backend.Equals("wd14", StringComparison.OrdinalIgnoreCase) ||
+            backend.Equals("onnx", StringComparison.OrdinalIgnoreCase))
+        {
+            var wdOpts = new Wd14TaggerOptions
+            {
+                ModelId = Wd14OnnxTagger.ResolveModelId(GetStringArg(args, "--model", "swinv2")),
+                GeneralThreshold = GetDoubleArg(args, "--threshold", 0.35),
+                CharacterThreshold = GetDoubleArg(args, "--char-threshold", 0.75),
+                MaxTags = GetIntArg(args, "--max-tags", 45),
+                IncludeRating = HasFlag(args, "--include-rating"),
+                TriggerWord = GetStringArgOrNull(args, "--trigger"),
+                ExcludeTags = GetStringArgOrNull(args, "--exclude-tags"),
+                OverwriteExisting = HasFlag(args, "--overwrite"),
+                MaxImages = GetIntArg(args, "--max-images", 0)
+            };
+
+            var progress = new Progress<string>(Console.WriteLine);
+            if (!string.IsNullOrWhiteSpace(testImage))
+            {
+                var prev = await Wd14OnnxTagger.TestSingleImageAsync(testImage, wdOpts, progress).ConfigureAwait(false);
+                Console.WriteLine($"WD14 ONNX Preview ({prev.ResolvedModel}, {prev.ElapsedMs} ms):");
+                if (!string.IsNullOrWhiteSpace(prev.RawOutput)) Console.WriteLine(prev.RawOutput);
+                Console.WriteLine($"\nCaption: {prev.CleanedCaption}");
+                return 0;
+            }
+
+            var wdSummary = await Wd14OnnxTagger.TagDirectoryAsync(args[0], wdOpts, progress).ConfigureAwait(false);
+            Console.WriteLine($"WD14 ONNX Tagging Complete ({wdSummary.ResolvedModel}): {wdSummary.Directory}");
+            Console.WriteLine($"  Total / Written     : {wdSummary.TotalImages:N0} images | written={wdSummary.Captioned:N0} skipped={wdSummary.SkippedExisting:N0} failed={wdSummary.Failed:N0}");
+            return wdSummary.Failed > 0 && wdSummary.Captioned == 0 ? 1 : 0;
+        }
+
         var options = new VisionCaptionOptions
         {
-            EndpointUrl = GetStringArg(args, "--endpoint", "http://127.0.0.1:11436"),
+            EndpointUrl = GetStringArg(args, "--endpoint", "http://127.0.0.1:11434"),
             ModelName = GetStringArg(args, "--model", "auto"),
             Style = GetStringArg(args, "--style", "dense").Equals("tags", StringComparison.OrdinalIgnoreCase)
                 ? FoundryCaptionStyle.ShortTags
@@ -181,8 +214,8 @@ public static class Program
             return prev.WasRefusal ? 1 : 0;
         }
 
-        var progress = new Progress<string>(Console.WriteLine);
-        var summary = await VisionShardCaptioner.CaptionDirectoryAsync(args[0], options, progress).ConfigureAwait(false);
+        var vlmProgress = new Progress<string>(Console.WriteLine);
+        var summary = await VisionShardCaptioner.CaptionDirectoryAsync(args[0], options, vlmProgress).ConfigureAwait(false);
         Console.WriteLine($"Vision Captioning Complete ({summary.ResolvedModel}): {summary.Directory}");
         Console.WriteLine($"  Total / Written     : {summary.TotalImages:N0} images | written={summary.Captioned:N0} skipped={summary.SkippedExisting:N0} refused={summary.SkippedRefusals:N0} failed={summary.Failed:N0}");
         return summary.Failed > 0 && summary.Captioned == 0 ? 1 : 0;
@@ -498,7 +531,7 @@ public static class Program
               blueprint    [--mode clean-room|hybrid] [--preset micro|tiny|s|b|l|xl] [--backend local|tpu] [--json]
               doctor       [--project <dir>] [--python <path>]
               setup-venv   <project_dir> [--python <path>]
-              caption      <raw_dir> [--fallback-from-filenames] [--endpoint http://127.0.0.1:11436] [--style dense|tags] [--test-image img.png]
+              caption      <raw_dir> [--backend wd14|vlm] [--model swinv2|vit|convnext|eva02|auto] [--threshold 0.35] [--endpoint http://127.0.0.1:11434] [--fallback-from-filenames] [--test-image img.png]
               curate       <raw_dir> <shards_dir> [--res 256] [--min-side 128] [--shard-size 1000] [--require-caption] [--json]
               tokenize     <shards_or_raw_dir> <out_tokenizer.json> [--vocab-size 4096]
               train        <project_dir> [--phase all|vae|precache|dit] [--stage 1|2|3] [--synthetic] [--max-steps N]

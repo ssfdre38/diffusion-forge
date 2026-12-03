@@ -26,6 +26,7 @@ public partial class MainWindow : Window
     private sealed record PreviewThumbItem(string FilePath, string Label, BitmapImage Thumbnail);
 
     private readonly bool _isLoaded;
+    private bool _suppressBackendChanged;
     private readonly string _defaultProjectsRoot;
     private readonly List<double> _lossHistory = new();
     private readonly ObservableCollection<PreviewThumbItem> _datasetThumbs = new();
@@ -33,6 +34,8 @@ public partial class MainWindow : Window
     private List<TensorGridRow> _allTensors = new();
     private CancellationTokenSource? _trainCts;
     private CancellationTokenSource? _thumbCts;
+    private CancellationTokenSource? _captionCts;
+    private string? _lastDetectedVlmSummary;
     private DiffusionForgeApiServer? _apiServer;
 
     public MainWindow()
@@ -46,6 +49,7 @@ public partial class MainWindow : Window
         ThumbStrip.ItemsSource = _datasetThumbs;
         GenHistoryStrip.ItemsSource = _genHistory;
         _isLoaded = true;
+        ApplyCaptionBackendUiState(probeIfVlm: false);
         RefreshBlueprintPreview();
         RefreshCheckpointsList();
     }
@@ -146,6 +150,7 @@ public partial class MainWindow : Window
     {
         _trainCts?.Cancel();
         _thumbCts?.Cancel();
+        _captionCts?.Cancel();
         if (_apiServer is not null)
         {
             try { await _apiServer.DisposeAsync(); } catch { }
@@ -158,6 +163,7 @@ public partial class MainWindow : Window
     {
         _trainCts?.Cancel();
         _thumbCts?.Cancel();
+        _captionCts?.Cancel();
         var srv = _apiServer;
         _apiServer = null;
         if (srv is not null)
@@ -652,7 +658,7 @@ public partial class MainWindow : Window
         try
         {
             SetStatus("Scanning folder & generating filename captions...", "#06B6D4");
-            var (written, skipped) = await DatasetFoundry.GenerateFallbackCaptionsAsync(rawInput, overwriteExisting: false);
+            var (written, skipped) = await DatasetFoundry.GenerateFallbackCaptionsAsync(rawInput, overwriteExisting: CaptionOverwriteCheck.IsChecked == true);
             ImagesLogBox.AppendText($"[Captions] Auto-generated {written:N0} filename/folder .txt captions (skipped {skipped:N0} existing).\n");
             SetStatus($"Generated {written:N0} filename captions cleanly.", "#10B981");
         }
@@ -718,29 +724,79 @@ public partial class MainWindow : Window
         }
     }
 
+    private bool IsWd14Backend => CaptionBackendBox.SelectedIndex == 0;
+
+    private Wd14TaggerOptions BuildWd14Options() => new()
+    {
+        ModelId = Wd14OnnxTagger.ResolveModelId(CaptionModelBox.SelectedItem as string),
+        GeneralThreshold = double.TryParse(Wd14ThresholdBox.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out double th)
+            ? Math.Clamp(th, 0.05, 0.99)
+            : 0.35,
+        MaxTags = int.TryParse(Wd14MaxTagsBox.Text, NumberStyles.Integer, CultureInfo.InvariantCulture, out int mt)
+            ? Math.Clamp(mt, 1, 200)
+            : 45,
+        TriggerWord = string.IsNullOrWhiteSpace(Wd14PrefixBox.Text) ? null : Wd14PrefixBox.Text.Trim(),
+        IncludeRating = Wd14RatingCheck.IsChecked == true,
+        OverwriteExisting = CaptionOverwriteCheck.IsChecked == true
+    };
+
     private VisionCaptionOptions BuildCaptionOptions() => new()
     {
         EndpointUrl = string.IsNullOrWhiteSpace(CaptionEndpointBox.Text) ? "http://127.0.0.1:11434" : CaptionEndpointBox.Text.Trim(),
         ModelName = CaptionModelBox.SelectedItem is string m && !string.IsNullOrWhiteSpace(m) ? m.Trim() : "auto",
-        Style = CaptionStyleBox.SelectedIndex == 1 ? FoundryCaptionStyle.ShortTags : FoundryCaptionStyle.DenseProse
+        Style = CaptionStyleBox.SelectedIndex == 1 ? FoundryCaptionStyle.ShortTags : FoundryCaptionStyle.DenseProse,
+        OverwriteExisting = CaptionOverwriteCheck.IsChecked == true
     };
 
-    private void CaptionBackend_Changed(object sender, SelectionChangedEventArgs e)
+    private void ApplyCaptionBackendUiState(bool probeIfVlm)
     {
-        if (!_isLoaded) return;
+        if (IsWd14Backend)
+        {
+            Wd14OptionsPanel.Visibility = Visibility.Visible;
+            VlmEndpointPanel.Visibility = Visibility.Collapsed;
+            VlmStylePanel.Visibility = Visibility.Collapsed;
+            RunCaptionBtn.Content = "WD14 ONNX Tag Folder";
+
+            var labels = Wd14OnnxTagger.Presets.Select(p => p.Label).ToList();
+            CaptionModelBox.ItemsSource = labels;
+            CaptionModelBox.SelectedIndex = 0;
+
+            var env = Wd14OnnxTagger.GetEnvironmentStatus();
+            string vlmSuffix = string.IsNullOrWhiteSpace(_lastDetectedVlmSummary) ? "" : $" • {_lastDetectedVlmSummary}";
+            VisionStatusBadge.Text = env.Summary + vlmSuffix;
+            VisionStatusBadge.Foreground = new SolidColorBrush(env.IsVenvPresent
+                ? Color.FromRgb(52, 211, 153)
+                : Color.FromRgb(34, 211, 238));
+            return;
+        }
+
+        Wd14OptionsPanel.Visibility = Visibility.Collapsed;
+        VlmEndpointPanel.Visibility = Visibility.Visible;
+        VlmStylePanel.Visibility = Visibility.Visible;
+        RunCaptionBtn.Content = "Vision Caption Folder";
+
         string? url = CaptionBackendBox.SelectedIndex switch
         {
-            0 => "http://127.0.0.1:11434",
-            1 => "http://127.0.0.1:11436",
-            2 => "http://127.0.0.1:8080",
-            3 => "http://127.0.0.1:1234",
+            1 => "http://127.0.0.1:11434",
+            2 => "http://127.0.0.1:11436",
+            3 => "http://127.0.0.1:8080",
+            4 => "http://127.0.0.1:1234",
             _ => null
         };
         if (url is not null)
         {
             CaptionEndpointBox.Text = url;
-            _ = ProbeVisionEndpointAsync(url, logToBox: false);
         }
+        if (probeIfVlm && !string.IsNullOrWhiteSpace(CaptionEndpointBox.Text))
+        {
+            _ = ProbeVisionEndpointAsync(CaptionEndpointBox.Text.Trim(), logToBox: false);
+        }
+    }
+
+    private void CaptionBackend_Changed(object sender, SelectionChangedEventArgs e)
+    {
+        if (!_isLoaded || _suppressBackendChanged) return;
+        ApplyCaptionBackendUiState(probeIfVlm: true);
     }
 
     private async void AutoDetectVision_Click(object sender, RoutedEventArgs e) =>
@@ -750,26 +806,54 @@ public partial class MainWindow : Window
     {
         try
         {
+            var wdEnv = Wd14OnnxTagger.GetEnvironmentStatus();
             var detected = await VisionShardCaptioner.AutoDetectEndpointAsync();
-            if (detected is null)
+            _lastDetectedVlmSummary = detected is not null ? $"{detected.ProviderName} live ({detected.Models.Count})" : null;
+
+            // On silent startup: prefer Local WD14 ONNX when its venv is already installed (250x faster on CPU, zero OOM).
+            if (!logToBox && wdEnv.IsVenvPresent)
             {
-                VisionStatusBadge.Text = "No local Vision server found (start Ollama or Haven)";
-                VisionStatusBadge.Foreground = new SolidColorBrush(Color.FromRgb(245, 158, 11));
-                PopulateVisionModels(Array.Empty<string>());
-                if (logToBox)
-                    ImagesLogBox.Text = "No local Vision LLM detected on :11436 (Haven), :11434 (Ollama), or :8080 (llama-server).\nStart Ollama / Haven or click 'Auto-Caption Filenames (Zero Server)'.";
+                _suppressBackendChanged = true;
+                try { CaptionBackendBox.SelectedIndex = 0; } finally { _suppressBackendChanged = false; }
+                ApplyCaptionBackendUiState(probeIfVlm: false);
                 return;
             }
 
-            CaptionEndpointBox.Text = detected.EndpointUrl;
-            CaptionBackendBox.SelectedIndex = detected.EndpointUrl switch
+            if (detected is null)
             {
-                "http://127.0.0.1:11434" => 0,
-                "http://127.0.0.1:11436" => 1,
-                "http://127.0.0.1:8080" => 2,
-                "http://127.0.0.1:1234" => 3,
-                _ => 4
-            };
+                if (!logToBox)
+                {
+                    _suppressBackendChanged = true;
+                    try { CaptionBackendBox.SelectedIndex = 0; } finally { _suppressBackendChanged = false; }
+                    ApplyCaptionBackendUiState(probeIfVlm: false);
+                    return;
+                }
+
+                VisionStatusBadge.Text = "No local Vision server found (use Local WD14 ONNX or start Ollama)";
+                VisionStatusBadge.Foreground = new SolidColorBrush(Color.FromRgb(245, 158, 11));
+                PopulateVisionModels(Array.Empty<string>());
+                ImagesLogBox.Text = "No local Vision LLM detected on :11436 (Haven), :11434 (Ollama), or :8080 (llama-server).\nSwitch Backend to 'Local WD14 ONNX (Fast CPU/GPU)', start Ollama/Haven, or click 'Filenames (Zero Server)'.";
+                return;
+            }
+
+            _suppressBackendChanged = true;
+            try
+            {
+                CaptionEndpointBox.Text = detected.EndpointUrl;
+                CaptionBackendBox.SelectedIndex = detected.EndpointUrl switch
+                {
+                    "http://127.0.0.1:11434" => 1,
+                    "http://127.0.0.1:11436" => 2,
+                    "http://127.0.0.1:8080" => 3,
+                    "http://127.0.0.1:1234" => 4,
+                    _ => 5
+                };
+            }
+            finally
+            {
+                _suppressBackendChanged = false;
+            }
+            ApplyCaptionBackendUiState(probeIfVlm: false);
             PopulateVisionModels(detected.Models);
             VisionStatusBadge.Text = $"{detected.ProviderName} live ({detected.Models.Count} models)";
             VisionStatusBadge.Foreground = new SolidColorBrush(Color.FromRgb(52, 211, 153));
@@ -794,6 +878,7 @@ public partial class MainWindow : Window
         try
         {
             var (vision, models) = await VisionShardCaptioner.DiscoverVisionModelsAsync(url);
+            if (IsWd14Backend) return; // User switched back to WD14 while probe was in flight.
             PopulateVisionModels(models);
             if (models.Count > 0 || vision)
             {
@@ -810,12 +895,13 @@ public partial class MainWindow : Window
             {
                 ImagesLogBox.Text = $"Vision Server: {url} | /health vision={vision} | found={models.Count}\nModels (vision-ranked first):\n" +
                                     (models.Count == 0
-                                        ? "  (none found — switch Backend to Ollama :11434, or click 'Auto-Caption Filenames')"
+                                        ? "  (none found — switch Backend to Local WD14 ONNX or Ollama :11434)"
                                         : string.Join("\n", models.Take(30).Select(m => $"  - {m}")));
             }
         }
         catch (Exception ex)
         {
+            if (IsWd14Backend) return;
             VisionStatusBadge.Text = "Probe failed";
             VisionStatusBadge.Foreground = new SolidColorBrush(Color.FromRgb(239, 68, 68));
             if (logToBox) ImagesLogBox.Text = $"Probe error: {ex.Message}";
@@ -843,15 +929,45 @@ public partial class MainWindow : Window
         if (dlg.ShowDialog(this) != true) return;
         try
         {
-            SetStatus($"Captioning preview {Path.GetFileName(dlg.FileName)}...", "#06B6D4");
-            var prev = await VisionShardCaptioner.TestSingleImageAsync(dlg.FileName, BuildCaptionOptions());
-            ImagesLogBox.Text = $"Vision Preview ({prev.ResolvedModel} | {prev.ElapsedMs} ms):\n\n{prev.CleanedCaption}";
-            SetStatus($"Preview caption finished in {prev.ElapsedMs} ms.", "#10B981");
+            TestCaptionBtn.IsEnabled = false;
+            RunCaptionBtn.IsEnabled = false;
+            ImagesLogBox.Clear();
+
+            if (IsWd14Backend)
+            {
+                var wdOpts = BuildWd14Options();
+                SetStatus($"Running Local WD14 ONNX on {Path.GetFileName(dlg.FileName)}...", "#06B6D4");
+                var status = new Progress<string>(msg =>
+                {
+                    ImagesLogBox.AppendText(msg + Environment.NewLine);
+                    ImagesLogBox.ScrollToEnd();
+                });
+                var prev = await Wd14OnnxTagger.TestSingleImageAsync(dlg.FileName, wdOpts, status);
+                ImagesLogBox.AppendText(
+                    $"\nWD14 ONNX Preview ({prev.ResolvedModel} | {prev.ElapsedMs} ms):\n" +
+                    (string.IsNullOrWhiteSpace(prev.RawOutput) ? "" : $"{prev.RawOutput}\n\n") +
+                    $"Final .txt Caption:\n{prev.CleanedCaption}\n");
+                ImagesLogBox.ScrollToEnd();
+                ApplyCaptionBackendUiState(probeIfVlm: false);
+                SetStatus($"WD14 ONNX tagged preview in {prev.ElapsedMs} ms.", "#10B981");
+            }
+            else
+            {
+                SetStatus($"Captioning preview {Path.GetFileName(dlg.FileName)}...", "#06B6D4");
+                var prev = await VisionShardCaptioner.TestSingleImageAsync(dlg.FileName, BuildCaptionOptions());
+                ImagesLogBox.Text = $"Vision Preview ({prev.ResolvedModel} | {prev.ElapsedMs} ms):\n\n{prev.CleanedCaption}";
+                SetStatus($"Preview caption finished in {prev.ElapsedMs} ms.", "#10B981");
+            }
         }
         catch (Exception ex)
         {
-            ImagesLogBox.Text = $"Preview failed: {ex.Message}";
+            ImagesLogBox.AppendText($"\nPreview failed: {ex.Message}\n");
             SetStatus($"Preview failed: {ex.Message}", "#EF4444");
+        }
+        finally
+        {
+            TestCaptionBtn.IsEnabled = true;
+            RunCaptionBtn.IsEnabled = true;
         }
     }
 
@@ -863,18 +979,46 @@ public partial class MainWindow : Window
             ImagesLogBox.Text = "Select an existing Raw Training Images Folder first.";
             return;
         }
+
+        _captionCts?.Cancel();
+        _captionCts = new CancellationTokenSource();
+        var token = _captionCts.Token;
+
         try
         {
             RunCaptionBtn.IsEnabled = false;
-            SetStatus("Running Vision LLM batch captioning...", "#06B6D4");
+            TestCaptionBtn.IsEnabled = false;
+            StopCaptionBtn.IsEnabled = true;
+            ImagesLogBox.Clear();
+
             var progress = new Progress<string>(msg =>
             {
                 ImagesLogBox.AppendText(msg + Environment.NewLine);
                 ImagesLogBox.ScrollToEnd();
             });
-            var summary = await VisionShardCaptioner.CaptionDirectoryAsync(rawInput, BuildCaptionOptions(), progress);
-            ImagesLogBox.AppendText($"\nVision Captioning Done ({summary.ResolvedModel}): written={summary.Captioned:N0}, skipped={summary.SkippedExisting:N0}, refused={summary.SkippedRefusals:N0}, failed={summary.Failed:N0}\n");
-            SetStatus($"Captioned {summary.Captioned:N0} images cleanly.", "#10B981");
+
+            VisionCaptionBatchSummary summary;
+            if (IsWd14Backend)
+            {
+                SetStatus("Running Local WD14 ONNX batch tagging...", "#06B6D4");
+                summary = await Wd14OnnxTagger.TagDirectoryAsync(rawInput, BuildWd14Options(), progress, token);
+                ImagesLogBox.AppendText($"\nWD14 ONNX Tagging Done ({summary.ResolvedModel}): written={summary.Captioned:N0}, skipped={summary.SkippedExisting:N0}, failed={summary.Failed:N0}\n");
+                ApplyCaptionBackendUiState(probeIfVlm: false);
+                SetStatus($"WD14 ONNX tagged {summary.Captioned:N0} images cleanly.", "#10B981");
+            }
+            else
+            {
+                SetStatus("Running Vision LLM batch captioning...", "#06B6D4");
+                summary = await VisionShardCaptioner.CaptionDirectoryAsync(rawInput, BuildCaptionOptions(), progress, token);
+                ImagesLogBox.AppendText($"\nVision Captioning Done ({summary.ResolvedModel}): written={summary.Captioned:N0}, skipped={summary.SkippedExisting:N0}, refused={summary.SkippedRefusals:N0}, failed={summary.Failed:N0}\n");
+                SetStatus($"Captioned {summary.Captioned:N0} images cleanly.", "#10B981");
+            }
+            ImagesLogBox.ScrollToEnd();
+        }
+        catch (OperationCanceledException)
+        {
+            ImagesLogBox.AppendText("\n[Cancelled] Batch tagging/captioning stopped by user.\n");
+            SetStatus("Batch captioning cancelled.", "#F59E0B");
         }
         catch (Exception ex)
         {
@@ -884,7 +1028,16 @@ public partial class MainWindow : Window
         finally
         {
             RunCaptionBtn.IsEnabled = true;
+            TestCaptionBtn.IsEnabled = true;
+            StopCaptionBtn.IsEnabled = false;
         }
+    }
+
+    private void StopCaption_Click(object sender, RoutedEventArgs e)
+    {
+        _captionCts?.Cancel();
+        StopCaptionBtn.IsEnabled = false;
+        SetStatus("Stopping batch captioning...", "#F59E0B");
     }
 
     // ==================== TAB 3: TRAIN FROM SCRATCH ====================
