@@ -9,6 +9,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
@@ -24,11 +25,20 @@ public partial class MainWindow : Window
 {
     private sealed record TensorGridRow(string Component, string Dtype, string ShapeText, string Name);
     private sealed record PreviewThumbItem(string FilePath, string Label, BitmapImage Thumbnail);
+    private readonly record struct LossPoint(int Step, double Loss);
 
     private readonly bool _isLoaded;
     private bool _suppressBackendChanged;
     private readonly string _defaultProjectsRoot;
-    private readonly List<double> _lossHistory = new();
+    private readonly List<LossPoint> _lossHistory = new();
+    private int _lossViewStart;
+    private int _lossViewCount = 300; // 0 = Fit All
+    private bool _lossFollowLive = true;
+    private bool _lossDragging;
+    private double _lossDragStartX;
+    private int _lossDragStartIdx;
+    private double? _lossHoverX;
+    private bool _suppressLossScroll;
     private readonly ObservableCollection<PreviewThumbItem> _datasetThumbs = new();
     private readonly ObservableCollection<PreviewThumbItem> _genHistory = new();
     private List<TensorGridRow> _allTensors = new();
@@ -1068,6 +1078,10 @@ public partial class MainWindow : Window
         string? valPrompt = string.IsNullOrWhiteSpace(TrainValPromptBox.Text) ? null : TrainValPromptBox.Text.Trim();
 
         _lossHistory.Clear();
+        _lossViewStart = 0;
+        _lossViewCount = 300;
+        _lossFollowLive = true;
+        _lossHoverX = null;
         RedrawLossChart();
         TrainLogBox.Clear();
         TrainProgressBar.Value = 0;
@@ -1190,16 +1204,20 @@ public partial class MainWindow : Window
 
             if (ev.Loss > 0 && double.IsFinite(ev.Loss))
             {
-                _lossHistory.Add(ev.Loss);
-                if (_lossHistory.Count > 300) _lossHistory.RemoveAt(0);
+                _lossHistory.Add(new LossPoint(ev.Step, ev.Loss));
+                if (_lossHistory.Count > 250_000)
+                {
+                    _lossHistory.RemoveAt(0);
+                    if (_lossViewStart > 0) _lossViewStart--;
+                }
                 RedrawLossChart();
             }
 
             if (!string.IsNullOrWhiteSpace(ev.SampleImagePath) && File.Exists(ev.SampleImagePath))
             {
                 TrainSampleImage.Source = LoadBitmapUnlocked(ev.SampleImagePath);
-                TrainSampleEmptyHint.Visibility = Visibility.Collapsed;
                 SamplePreviewTitle.Text = $"LIVE SAMPLE — {tag} STEP {ev.Step:N0}";
+                UpdateSamplePreviewVisibility();
             }
         }
         else if (ev.EventType == "stopped")
@@ -1213,6 +1231,206 @@ public partial class MainWindow : Window
             TrainProgressBar.Value = 100;
             LiveStepLbl.Text = $"{ev.Phase.ToUpperInvariant()} DONE";
             SetStatus($"{tag} complete!", "#10B981");
+        }
+    }
+
+    private void HidePreviewToggle_Changed(object sender, RoutedEventArgs e)
+    {
+        if (!_isLoaded) return;
+        UpdateSamplePreviewVisibility();
+    }
+
+    private void UpdateSamplePreviewVisibility()
+    {
+        bool hidden = HidePreviewToggle.IsChecked == true;
+        HidePreviewToggle.Content = hidden ? "Show Preview" : "Hide Preview";
+        if (hidden)
+        {
+            TrainSampleImage.Visibility = Visibility.Collapsed;
+            TrainSampleEmptyHint.Visibility = Visibility.Collapsed;
+            TrainSamplePrivacyOverlay.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            TrainSamplePrivacyOverlay.Visibility = Visibility.Collapsed;
+            TrainSampleImage.Visibility = Visibility.Visible;
+            TrainSampleEmptyHint.Visibility = TrainSampleImage.Source is null ? Visibility.Visible : Visibility.Collapsed;
+        }
+    }
+
+    private (int Start, int Count) GetLossViewport()
+    {
+        int total = _lossHistory.Count;
+        if (total < 2) return (0, total);
+        int count = _lossViewCount <= 0 ? total : Math.Clamp(_lossViewCount, Math.Min(20, total), total);
+        int maxStart = Math.Max(0, total - count);
+        int start = _lossFollowLive ? maxStart : Math.Clamp(_lossViewStart, 0, maxStart);
+        _lossViewStart = start;
+        return (start, count);
+    }
+
+    private void SyncLossScrollbar(int start, int count, int total)
+    {
+        _suppressLossScroll = true;
+        try
+        {
+            if (total <= count || count < 2)
+            {
+                LossChartScroll.IsEnabled = false;
+                LossChartScroll.Minimum = 0;
+                LossChartScroll.Maximum = 0;
+                LossChartScroll.ViewportSize = 1;
+                LossChartScroll.Value = 0;
+            }
+            else
+            {
+                LossChartScroll.IsEnabled = true;
+                LossChartScroll.Minimum = 0;
+                LossChartScroll.Maximum = total - count;
+                LossChartScroll.ViewportSize = count;
+                LossChartScroll.SmallChange = Math.Max(1, count / 10);
+                LossChartScroll.LargeChange = Math.Max(1, count / 2);
+                LossChartScroll.Value = start;
+            }
+        }
+        finally
+        {
+            _suppressLossScroll = false;
+        }
+
+        LossLiveBtn.BorderBrush = new SolidColorBrush(_lossFollowLive
+            ? Color.FromRgb(6, 182, 212)
+            : Color.FromRgb(38, 44, 58));
+        LossLiveBtn.Foreground = new SolidColorBrush(_lossFollowLive
+            ? Color.FromRgb(34, 211, 238)
+            : Color.FromRgb(203, 213, 225));
+    }
+
+    private void LossChartScroll_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+    {
+        if (!_isLoaded || _suppressLossScroll || _lossHistory.Count < 2) return;
+        var (_, count) = GetLossViewport();
+        int maxStart = Math.Max(0, _lossHistory.Count - count);
+        _lossViewStart = Math.Clamp((int)Math.Round(e.NewValue), 0, maxStart);
+        _lossFollowLive = _lossViewStart >= maxStart;
+        RedrawLossChart();
+    }
+
+    private void LossZoomIn_Click(object sender, RoutedEventArgs e) => ZoomLossChart(0.65, 0.5);
+    private void LossZoomOut_Click(object sender, RoutedEventArgs e) => ZoomLossChart(1.5, 0.5);
+
+    private void LossFitAll_Click(object sender, RoutedEventArgs e)
+    {
+        _lossViewCount = 0;
+        _lossFollowLive = true;
+        RedrawLossChart();
+    }
+
+    private void LossLive_Click(object sender, RoutedEventArgs e)
+    {
+        if (_lossViewCount == 0 && _lossHistory.Count > 300)
+        {
+            _lossViewCount = 300;
+        }
+        _lossFollowLive = true;
+        RedrawLossChart();
+    }
+
+    private void ZoomLossChart(double factor, double anchorFrac)
+    {
+        int total = _lossHistory.Count;
+        if (total < 3) return;
+        var (start, count) = GetLossViewport();
+        double anchorIdx = start + Math.Clamp(anchorFrac, 0.0, 1.0) * (count - 1);
+        int minWin = Math.Min(30, total);
+        int nextCount = (int)Math.Round(count * factor);
+        if (nextCount == count) nextCount += factor < 1.0 ? -1 : 1;
+
+        if (nextCount >= total)
+        {
+            _lossViewCount = 0;
+            _lossViewStart = 0;
+            _lossFollowLive = true;
+        }
+        else
+        {
+            _lossViewCount = Math.Clamp(nextCount, minWin, total);
+            int maxStart = Math.Max(0, total - _lossViewCount);
+            _lossViewStart = Math.Clamp((int)Math.Round(anchorIdx - Math.Clamp(anchorFrac, 0.0, 1.0) * (_lossViewCount - 1)), 0, maxStart);
+            _lossFollowLive = _lossViewStart >= maxStart;
+        }
+        RedrawLossChart();
+    }
+
+    private void LossChart_MouseWheel(object sender, MouseWheelEventArgs e)
+    {
+        int total = _lossHistory.Count;
+        if (total < 3) return;
+        e.Handled = true;
+
+        var (start, count) = GetLossViewport();
+        if (Keyboard.Modifiers.HasFlag(ModifierKeys.Shift))
+        {
+            int delta = Math.Max(5, count / 6) * (e.Delta > 0 ? -1 : 1);
+            int maxStart = Math.Max(0, total - count);
+            _lossViewStart = Math.Clamp(start + delta, 0, maxStart);
+            _lossFollowLive = _lossViewStart >= maxStart;
+            RedrawLossChart();
+            return;
+        }
+
+        double w = LossChartCanvas.ActualWidth;
+        double mx = e.GetPosition(LossChartCanvas).X;
+        double anchorFrac = w > 20 ? Math.Clamp((mx - 8.0) / (w - 16.0), 0.0, 1.0) : 0.5;
+        ZoomLossChart(e.Delta > 0 ? 0.75 : 1.35, anchorFrac);
+    }
+
+    private void LossChart_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (_lossHistory.Count < 3) return;
+        var (start, count) = GetLossViewport();
+        if (count >= _lossHistory.Count) return;
+        _lossDragging = true;
+        _lossDragStartX = e.GetPosition(LossChartCanvas).X;
+        _lossDragStartIdx = start;
+        LossChartCanvas.CaptureMouse();
+    }
+
+    private void LossChart_MouseMove(object sender, MouseEventArgs e)
+    {
+        if (_lossHistory.Count < 2) return;
+        double mx = e.GetPosition(LossChartCanvas).X;
+        _lossHoverX = mx;
+
+        if (_lossDragging)
+        {
+            var (_, count) = GetLossViewport();
+            double plotW = Math.Max(1.0, LossChartCanvas.ActualWidth - 16.0);
+            double dx = mx - _lossDragStartX;
+            int shift = (int)Math.Round(dx * count / plotW);
+            int maxStart = Math.Max(0, _lossHistory.Count - count);
+            _lossViewStart = Math.Clamp(_lossDragStartIdx - shift, 0, maxStart);
+            _lossFollowLive = _lossViewStart >= maxStart;
+        }
+
+        RedrawLossChart();
+    }
+
+    private void LossChart_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        if (_lossDragging)
+        {
+            _lossDragging = false;
+            LossChartCanvas.ReleaseMouseCapture();
+        }
+    }
+
+    private void LossChart_MouseLeave(object sender, MouseEventArgs e)
+    {
+        if (!_lossDragging)
+        {
+            _lossHoverX = null;
+            RedrawLossChart();
         }
     }
 
@@ -1237,16 +1455,29 @@ public partial class MainWindow : Window
             });
         }
 
-        if (_lossHistory.Count < 2)
+        int total = _lossHistory.Count;
+        if (total < 2)
         {
+            SyncLossScrollbar(0, total, total);
             LossRangeLbl.Text = "Waiting for telemetry...";
+            LossRangeLbl.Foreground = new SolidColorBrush(Color.FromRgb(100, 116, 139));
             return;
         }
 
-        double min = _lossHistory.Min();
-        double max = _lossHistory.Max();
+        var (start, count) = GetLossViewport();
+        SyncLossScrollbar(start, count, total);
+        int endIdx = start + count - 1;
+
+        double min = double.MaxValue;
+        double max = double.MinValue;
+        for (int i = start; i <= endIdx; i++)
+        {
+            double v = _lossHistory[i].Loss;
+            if (v < min) min = v;
+            if (v > max) max = v;
+        }
         double span = Math.Max(1e-6, max - min);
-        LossRangeLbl.Text = $"min {min:0.0000} • max {max:0.0000} • latest {_lossHistory[^1]:0.0000}";
+        double plotW = Math.Max(1.0, w - 16.0);
 
         var line = new Polyline
         {
@@ -1262,19 +1493,92 @@ public partial class MainWindow : Window
                 new Point(0, 0), new Point(0, 1))
         };
 
-        area.Points.Add(new Point(8, h - 6));
-        for (int i = 0; i < _lossHistory.Count; i++)
-        {
-            double x = 8 + (w - 16) * i / (_lossHistory.Count - 1);
-            double y = (h - 10) - (h - 20) * ((_lossHistory[i] - min) / span);
-            var pt = new Point(x, y);
-            line.Points.Add(pt);
-            area.Points.Add(pt);
-        }
-        area.Points.Add(new Point(w - 8, h - 6));
+        double MapX(int idx) => 8.0 + plotW * (idx - start) / Math.Max(1, count - 1);
+        double MapY(double loss) => (h - 10.0) - (h - 20.0) * ((loss - min) / span);
 
+        area.Points.Add(new Point(8, h - 6));
+
+        int maxBuckets = Math.Max(120, Math.Min(600, (int)plotW));
+        if (count <= maxBuckets)
+        {
+            for (int i = start; i <= endIdx; i++)
+            {
+                var pt = new Point(MapX(i), MapY(_lossHistory[i].Loss));
+                line.Points.Add(pt);
+                area.Points.Add(pt);
+            }
+        }
+        else
+        {
+            // Fast min/max pixel-column envelope decimation keeps spikes sharp at 60 FPS even with 100K+ steps
+            for (int b = 0; b < maxBuckets; b++)
+            {
+                int bStart = start + (int)((long)b * count / maxBuckets);
+                int bEnd = start + (int)((long)(b + 1) * count / maxBuckets) - 1;
+                if (bEnd < bStart) bEnd = bStart;
+                if (bEnd > endIdx) bEnd = endIdx;
+
+                int minIdx = bStart, maxIdx = bStart;
+                double bMin = _lossHistory[bStart].Loss, bMax = bMin;
+                for (int i = bStart + 1; i <= bEnd; i++)
+                {
+                    double v = _lossHistory[i].Loss;
+                    if (v < bMin) { bMin = v; minIdx = i; }
+                    if (v > bMax) { bMax = v; maxIdx = i; }
+                }
+
+                int firstIdx = Math.Min(minIdx, maxIdx);
+                int secondIdx = Math.Max(minIdx, maxIdx);
+                var pt1 = new Point(MapX(firstIdx), MapY(_lossHistory[firstIdx].Loss));
+                line.Points.Add(pt1);
+                area.Points.Add(pt1);
+                if (secondIdx != firstIdx)
+                {
+                    var pt2 = new Point(MapX(secondIdx), MapY(_lossHistory[secondIdx].Loss));
+                    line.Points.Add(pt2);
+                    area.Points.Add(pt2);
+                }
+            }
+        }
+
+        area.Points.Add(new Point(w - 8, h - 6));
         LossChartCanvas.Children.Add(area);
         LossChartCanvas.Children.Add(line);
+
+        // Hover crosshair + exact step/loss inspection readout
+        if (_lossHoverX is double hx && hx >= 8.0 && hx <= w - 8.0)
+        {
+            int hIdx = Math.Clamp(start + (int)Math.Round(((hx - 8.0) / plotW) * (count - 1)), start, endIdx);
+            var hp = _lossHistory[hIdx];
+            double cx = MapX(hIdx);
+            double cy = MapY(hp.Loss);
+
+            LossChartCanvas.Children.Add(new Line
+            {
+                X1 = cx, X2 = cx, Y1 = 4, Y2 = h - 4,
+                Stroke = new SolidColorBrush(Color.FromArgb(140, 34, 211, 238)),
+                StrokeThickness = 1,
+                StrokeDashArray = [3, 3]
+            });
+            var dot = new Ellipse
+            {
+                Width = 7, Height = 7,
+                Fill = new SolidColorBrush(Color.FromRgb(34, 211, 238)),
+                Stroke = new SolidColorBrush(Color.FromRgb(15, 19, 28)),
+                StrokeThickness = 1.5
+            };
+            Canvas.SetLeft(dot, cx - 3.5);
+            Canvas.SetTop(dot, cy - 3.5);
+            LossChartCanvas.Children.Add(dot);
+
+            LossRangeLbl.Text = $"step {hp.Step:N0} • loss {hp.Loss:0.00000}   |   view {_lossHistory[start].Step:N0}–{_lossHistory[endIdx].Step:N0}";
+            LossRangeLbl.Foreground = new SolidColorBrush(Color.FromRgb(34, 211, 238));
+        }
+        else
+        {
+            LossRangeLbl.Text = $"steps {_lossHistory[start].Step:N0}–{_lossHistory[endIdx].Step:N0} • min {min:0.0000} • max {max:0.0000} • latest {_lossHistory[^1].Loss:0.0000}";
+            LossRangeLbl.Foreground = new SolidColorBrush(Color.FromRgb(148, 163, 184));
+        }
     }
 
     // ==================== TAB 4: GENERATE & TEST ====================

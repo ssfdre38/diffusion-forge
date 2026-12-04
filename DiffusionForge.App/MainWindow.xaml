@@ -315,6 +315,68 @@
             </Setter>
         </Style>
 
+        <Style x:Key="MiniChartBtn" TargetType="Button">
+            <Setter Property="Background" Value="#0F131C"/>
+            <Setter Property="Foreground" Value="#CBD5E1"/>
+            <Setter Property="BorderBrush" Value="#262C3A"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="FontSize" Value="10"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Padding" Value="6,1"/>
+            <Setter Property="Margin" Value="4,0,0,0"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Focusable" Value="False"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bd" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="4" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="#06B6D4"/>
+                                <Setter Property="Foreground" Value="#FFFFFF"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="MiniPrivacyToggle" TargetType="ToggleButton">
+            <Setter Property="Background" Value="#0F131C"/>
+            <Setter Property="Foreground" Value="#94A3B8"/>
+            <Setter Property="BorderBrush" Value="#262C3A"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="FontSize" Value="10"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Padding" Value="8,2"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Focusable" Value="False"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ToggleButton">
+                        <Border x:Name="Bd" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="4" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="#06B6D4"/>
+                                <Setter Property="Foreground" Value="#FFFFFF"/>
+                            </Trigger>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="#2D2250"/>
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="#8B5CF6"/>
+                                <Setter Property="Foreground" Value="#FFFFFF"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
         <!-- Custom Titlebar Chrome Buttons -->
         <Style x:Key="TitleBarBtn" TargetType="Button">
             <Setter Property="Width" Value="44"/>
@@ -1215,11 +1277,27 @@
                                 <Border Grid.Row="0" Background="#141923" BorderBrush="#262C3A" BorderThickness="1" CornerRadius="8" Padding="10">
                                     <DockPanel>
                                         <DockPanel DockPanel.Dock="Top" Margin="0,0,0,5">
-                                            <TextBlock Text="LIVE LOSS CURVE" FontSize="10" FontWeight="Bold" Foreground="#06B6D4"/>
-                                            <TextBlock x:Name="LossRangeLbl" DockPanel.Dock="Right" Text="Waiting for telemetry..." FontSize="10" Foreground="#64748B" HorizontalAlignment="Right"/>
+                                            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="8,0,0,0">
+                                                <Button Content="-" Style="{StaticResource MiniChartBtn}" Click="LossZoomOut_Click" ToolTip="Zoom out (show more steps)"/>
+                                                <Button Content="+" Style="{StaticResource MiniChartBtn}" Click="LossZoomIn_Click" ToolTip="Zoom in (fewer steps)"/>
+                                                <Button Content="All" Style="{StaticResource MiniChartBtn}" Click="LossFitAll_Click" ToolTip="Fit entire training run from step 1"/>
+                                                <Button x:Name="LossLiveBtn" Content="Live" Style="{StaticResource MiniChartBtn}" Click="LossLive_Click" ToolTip="Snap to latest step and auto-follow"/>
+                                            </StackPanel>
+                                            <TextBlock DockPanel.Dock="Left" Text="LIVE LOSS CURVE" FontSize="10" FontWeight="Bold" Foreground="#06B6D4" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                                            <TextBlock x:Name="LossRangeLbl" Text="Waiting for telemetry..." FontSize="10" Foreground="#94A3B8" VerticalAlignment="Center" HorizontalAlignment="Right" TextTrimming="CharacterEllipsis"/>
                                         </DockPanel>
+                                        <ScrollBar x:Name="LossChartScroll" DockPanel.Dock="Bottom" Orientation="Horizontal" Margin="0,5,0,0"
+                                                   Minimum="0" Maximum="0" Value="0" ViewportSize="1" IsEnabled="False"
+                                                   ValueChanged="LossChartScroll_ValueChanged"/>
                                         <Border Background="#0F131C" BorderBrush="#1E2636" BorderThickness="1" CornerRadius="5">
-                                            <Canvas x:Name="LossChartCanvas" ClipToBounds="True" SizeChanged="LossChart_SizeChanged"/>
+                                            <Canvas x:Name="LossChartCanvas" Background="Transparent" ClipToBounds="True" Cursor="SizeWE"
+                                                    ToolTip="Drag or use scrollbar to pan history • Mouse wheel to zoom • Shift+Wheel to scroll • Hover for exact step &amp; loss"
+                                                    SizeChanged="LossChart_SizeChanged"
+                                                    MouseWheel="LossChart_MouseWheel"
+                                                    MouseLeftButtonDown="LossChart_MouseLeftButtonDown"
+                                                    MouseMove="LossChart_MouseMove"
+                                                    MouseLeftButtonUp="LossChart_MouseLeftButtonUp"
+                                                    MouseLeave="LossChart_MouseLeave"/>
                                         </Border>
                                     </DockPanel>
                                 </Border>
@@ -1233,7 +1311,12 @@
 
                             <Border Grid.Column="2" Background="#141923" BorderBrush="#262C3A" BorderThickness="1" CornerRadius="8" Padding="12">
                                 <DockPanel>
-                                    <TextBlock DockPanel.Dock="Top" x:Name="SamplePreviewTitle" Text="LIVE MODEL SAMPLE PREVIEW" FontSize="11" FontWeight="Bold" Foreground="#10B981" Margin="0,0,0,8"/>
+                                    <DockPanel DockPanel.Dock="Top" Margin="0,0,0,8">
+                                        <TextBlock x:Name="SamplePreviewTitle" Text="LIVE MODEL SAMPLE PREVIEW" FontSize="11" FontWeight="Bold" Foreground="#10B981" VerticalAlignment="Center"/>
+                                        <ToggleButton x:Name="HidePreviewToggle" DockPanel.Dock="Right" Content="Hide Preview" Style="{StaticResource MiniPrivacyToggle}"
+                                                      HorizontalAlignment="Right" Checked="HidePreviewToggle_Changed" Unchecked="HidePreviewToggle_Changed"
+                                                      ToolTip="Hide live training sample image for clean screen-sharing / screenshots"/>
+                                    </DockPanel>
                                     <Border Background="#0F131C" BorderBrush="#262C3A" BorderThickness="1" CornerRadius="6">
                                         <Grid>
                                             <StackPanel x:Name="TrainSampleEmptyHint" VerticalAlignment="Center" HorizontalAlignment="Center" Margin="20">
@@ -1242,6 +1325,11 @@
                                                            FontSize="11.5" Foreground="#64748B" TextWrapping="Wrap" TextAlignment="Center" Margin="0,8,0,0"/>
                                             </StackPanel>
                                             <Image x:Name="TrainSampleImage" Stretch="Uniform"/>
+                                            <StackPanel x:Name="TrainSamplePrivacyOverlay" Visibility="Collapsed" VerticalAlignment="Center" HorizontalAlignment="Center" Margin="20">
+                                                <TextBlock Text="LIVE PREVIEW HIDDEN" FontSize="13" FontWeight="Bold" Foreground="#94A3B8" HorizontalAlignment="Center"/>
+                                                <TextBlock Text="Privacy mode enabled — click 'Show Preview' to reveal."
+                                                           FontSize="10.5" Foreground="#64748B" TextWrapping="Wrap" TextAlignment="Center" Margin="0,6,0,0"/>
+                                            </StackPanel>
                                         </Grid>
                                     </Border>
                                 </DockPanel>
