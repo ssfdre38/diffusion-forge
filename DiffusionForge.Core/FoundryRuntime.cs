@@ -269,6 +269,19 @@ public static class FoundryRuntime
         }
     }
 
+    /// <summary>Signals train_kernel.py to finish the current step, save a resumable checkpoint, and exit cleanly.</summary>
+    public static void RequestGracefulStop(string projectDir)
+    {
+        if (string.IsNullOrWhiteSpace(projectDir)) return;
+        try
+        {
+            string outDir = Path.Combine(FoundryPaths.ExpandPath(projectDir), "out");
+            Directory.CreateDirectory(outDir);
+            File.WriteAllText(Path.Combine(outDir, ".stop_requested"), DateTimeOffset.UtcNow.ToString("O"));
+        }
+        catch { }
+    }
+
     /// <summary>Executes VAE training, latent pre-caching, DiT training, or the full from-scratch pipeline live.</summary>
     public static async Task<int> RunTrainingAsync(
         TrainingRunOptions options,
@@ -287,6 +300,13 @@ public static class FoundryRuntime
             var loadedProfile = DitBlueprint.LoadProject(resolvedDir);
             string resolvedPy = ResolvePythonExecutable(resolvedDir, options.PythonExecutable)
                                 ?? throw new InvalidOperationException("Python not found. Run 'doctor' or create a project .venv first.");
+
+            try
+            {
+                string staleStop = Path.Combine(resolvedDir, "out", ".stop_requested");
+                if (File.Exists(staleStop)) File.Delete(staleStop);
+            }
+            catch { }
 
             string resolvedShards = string.IsNullOrWhiteSpace(options.ShardsDirOverride)
                 ? Path.Combine(resolvedDir, "shards")
@@ -320,16 +340,24 @@ public static class FoundryRuntime
 
         if (phase is "vae" or "all" && profile.Mode == FoundryMode.CleanRoomScratch)
         {
-            var vaeArgs = new List<string> { "train_kernel.py", "--phase", "vae", "--config", "dit_config.json", "--shards-dir", shardsDir, "--output-dir", "out" };
-            if (!string.IsNullOrWhiteSpace(rawDir)) { vaeArgs.Add("--raw-dir"); vaeArgs.Add(rawDir); }
-            if (options.ResolutionOverride > 0) { vaeArgs.Add("--resolution"); vaeArgs.Add(options.ResolutionOverride.ToString(CultureInfo.InvariantCulture)); }
-            if (options.MaxStepsOverride > 0) { vaeArgs.Add("--max-steps"); vaeArgs.Add(options.MaxStepsOverride.ToString(CultureInfo.InvariantCulture)); }
-            if (options.BatchSizeOverride > 0) { vaeArgs.Add("--batch-size"); vaeArgs.Add(options.BatchSizeOverride.ToString(CultureInfo.InvariantCulture)); }
-            if (options.SyntheticSmokeTest) vaeArgs.Add("--synthetic");
+            string completedVae = Path.Combine(dir, "out", $"{profile.ModelName}_vae.safetensors");
+            if (phase == "all" && !options.SyntheticSmokeTest && File.Exists(completedVae))
+            {
+                log?.Report($"[Train] Found completed Clean-Room KL-VAE ({Path.GetFileName(completedVae)}) — skipping Phase 1 and continuing to Phase 2 DiT.");
+            }
+            else
+            {
+                var vaeArgs = new List<string> { "train_kernel.py", "--phase", "vae", "--config", "dit_config.json", "--shards-dir", shardsDir, "--output-dir", "out" };
+                if (!string.IsNullOrWhiteSpace(rawDir)) { vaeArgs.Add("--raw-dir"); vaeArgs.Add(rawDir); }
+                if (options.ResolutionOverride > 0) { vaeArgs.Add("--resolution"); vaeArgs.Add(options.ResolutionOverride.ToString(CultureInfo.InvariantCulture)); }
+                if (options.MaxStepsOverride > 0) { vaeArgs.Add("--max-steps"); vaeArgs.Add(options.MaxStepsOverride.ToString(CultureInfo.InvariantCulture)); }
+                if (options.BatchSizeOverride > 0) { vaeArgs.Add("--batch-size"); vaeArgs.Add(options.BatchSizeOverride.ToString(CultureInfo.InvariantCulture)); }
+                if (options.SyntheticSmokeTest) vaeArgs.Add("--synthetic");
 
-            log?.Report($"[Train] Starting Phase 1 — Clean-Room KL-VAE ({profile.ModelName})...");
-            int rc = await RunProcessStreamingAsync(py, vaeArgs, dir, log, telemetry, ct).ConfigureAwait(false);
-            if (rc != 0 || phase == "vae") return rc;
+                log?.Report($"[Train] Starting Phase 1 — Clean-Room KL-VAE ({profile.ModelName})...");
+                var (rc, stoppedCleanly) = await RunProcessStreamingDetailedAsync(py, vaeArgs, dir, log, telemetry, ct).ConfigureAwait(false);
+                if (rc != 0 || stoppedCleanly || phase == "vae") return rc;
+            }
         }
 
         if (phase is "precache" or "all" && profile.Mode == FoundryMode.HybridOpenLatent && !options.SyntheticSmokeTest)
@@ -502,6 +530,18 @@ public static class FoundryRuntime
         IProgress<TrainingTelemetryEvent>? telemetry,
         CancellationToken ct)
     {
+        var (rc, _) = await RunProcessStreamingDetailedAsync(executable, args, workingDir, log, telemetry, ct).ConfigureAwait(false);
+        return rc;
+    }
+
+    private static async Task<(int ExitCode, bool StoppedCleanly)> RunProcessStreamingDetailedAsync(
+        string executable,
+        IReadOnlyList<string> args,
+        string workingDir,
+        IProgress<string>? log,
+        IProgress<TrainingTelemetryEvent>? telemetry,
+        CancellationToken ct)
+    {
         var psi = new ProcessStartInfo(executable)
         {
             WorkingDirectory = workingDir,
@@ -522,6 +562,8 @@ public static class FoundryRuntime
             try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
         });
 
+        bool stoppedCleanly = false;
+
         async Task PumpAsync(StreamReader reader, bool isErr)
         {
             while (await reader.ReadLineAsync().ConfigureAwait(false) is string line)
@@ -538,6 +580,11 @@ public static class FoundryRuntime
                     {
                         log?.Report($"[{ev.Phase.ToUpperInvariant()}{(ev.Stage > 0 ? $" S{ev.Stage}" : "")}] step {ev.Step}/{ev.TotalSteps} | loss={ev.Loss:0.00000} | lr={ev.LearningRate:0.##E-0} | {ev.StepsPerSec:0.00} step/s");
                     }
+                    else if (ev.EventType == "stopped")
+                    {
+                        stoppedCleanly = true;
+                        log?.Report($"[{ev.Phase.ToUpperInvariant()}] Saved resumable stop checkpoint (step {ev.Step:N0}/{ev.TotalSteps:N0}) -> {ev.CheckpointPath}");
+                    }
                     else if (ev.EventType == "done")
                     {
                         log?.Report($"[{ev.Phase.ToUpperInvariant()}] Complete -> {ev.CheckpointPath}");
@@ -553,6 +600,6 @@ public static class FoundryRuntime
         Task tOut = PumpAsync(proc.StandardOutput, false);
         Task tErr = PumpAsync(proc.StandardError, true);
         await Task.WhenAll(tOut, tErr, proc.WaitForExitAsync(ct)).ConfigureAwait(false);
-        return proc.ExitCode;
+        return (proc.ExitCode, stoppedCleanly);
     }
 }

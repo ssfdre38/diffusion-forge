@@ -406,7 +406,7 @@ public static class DatasetFoundry
 
         progress?.Report($"[Foundry] Scanning {files.Length:N0} candidate files in {inDir}...");
 
-        int rejCorrupt = 0, rejAnim = 0, rejLowRes = 0, rejAspect = 0, rejNoCap = 0;
+        int rejCorrupt = 0, rejAnim = 0, rejLowRes = 0, rejAspect = 0, rejNoCap = 0, audited = 0;
         var rawAccepted = new ConcurrentBag<CuratedCandidate>();
 
         await Parallel.ForEachAsync(files, new ParallelOptions
@@ -415,57 +415,68 @@ public static class DatasetFoundry
             CancellationToken = ct
         }, async (file, token) =>
         {
-            var probe = ProbeImageFile(file);
-            if (!probe.IsStaticImage)
+            try
             {
-                if (probe.ErrorReason is not null &&
-                    (probe.ErrorReason.Contains("Truncated", StringComparison.OrdinalIgnoreCase) ||
-                     probe.ErrorReason.Contains("Invalid", StringComparison.OrdinalIgnoreCase)))
+                var probe = ProbeImageFile(file);
+                if (!probe.IsStaticImage)
                 {
-                    Interlocked.Increment(ref rejCorrupt);
+                    if (probe.ErrorReason is not null &&
+                        (probe.ErrorReason.Contains("Truncated", StringComparison.OrdinalIgnoreCase) ||
+                         probe.ErrorReason.Contains("Invalid", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        Interlocked.Increment(ref rejCorrupt);
+                    }
+                    else
+                    {
+                        Interlocked.Increment(ref rejAnim);
+                    }
+                    return;
                 }
-                else
+
+                int shortSide = Math.Min(probe.Width, probe.Height);
+                int longSide = Math.Max(probe.Width, probe.Height);
+                if (shortSide < options.MinShortSide)
                 {
-                    Interlocked.Increment(ref rejAnim);
+                    Interlocked.Increment(ref rejLowRes);
+                    return;
                 }
-                return;
-            }
 
-            int shortSide = Math.Min(probe.Width, probe.Height);
-            int longSide = Math.Max(probe.Width, probe.Height);
-            if (shortSide < options.MinShortSide)
+                double aspect = (double)longSide / Math.Max(1, shortSide);
+                if (aspect > options.MaxAspectRatio)
+                {
+                    Interlocked.Increment(ref rejAspect);
+                    return;
+                }
+
+                string capPath = Path.ChangeExtension(file, ".txt");
+                string caption = File.Exists(capPath)
+                    ? (await File.ReadAllTextAsync(capPath, token).ConfigureAwait(false)).Trim()
+                    : options.DefaultFallbackCaption;
+
+                if (options.RequireCaption && string.IsNullOrWhiteSpace(caption))
+                {
+                    Interlocked.Increment(ref rejNoCap);
+                    return;
+                }
+
+                string sha = options.DeduplicateSha256
+                    ? await ComputeSha256HexAsync(file, token).ConfigureAwait(false)
+                    : string.Empty;
+                string bucket = ComputeAspectBucket(probe.Width, probe.Height, options.TargetResolution, options.BucketStep);
+                string rel = Path.GetRelativePath(inDir, file).Replace('\\', '/');
+
+                rawAccepted.Add(new CuratedCandidate(
+                    file, rel, Path.GetExtension(file).TrimStart('.').ToLowerInvariant(),
+                    probe.Format, probe.Width, probe.Height, bucket, sha, caption));
+            }
+            finally
             {
-                Interlocked.Increment(ref rejLowRes);
-                return;
+                int done = Interlocked.Increment(ref audited);
+                if (done % 500 == 0 || done == files.Length)
+                {
+                    progress?.Report($"[Foundry] Audited {done:N0}/{files.Length:N0} files (accepted={rawAccepted.Count:N0})...");
+                }
             }
-
-            double aspect = (double)longSide / Math.Max(1, shortSide);
-            if (aspect > options.MaxAspectRatio)
-            {
-                Interlocked.Increment(ref rejAspect);
-                return;
-            }
-
-            string capPath = Path.ChangeExtension(file, ".txt");
-            string caption = File.Exists(capPath)
-                ? (await File.ReadAllTextAsync(capPath, token).ConfigureAwait(false)).Trim()
-                : options.DefaultFallbackCaption;
-
-            if (options.RequireCaption && string.IsNullOrWhiteSpace(caption))
-            {
-                Interlocked.Increment(ref rejNoCap);
-                return;
-            }
-
-            string sha = options.DeduplicateSha256
-                ? await ComputeSha256HexAsync(file, token).ConfigureAwait(false)
-                : string.Empty;
-            string bucket = ComputeAspectBucket(probe.Width, probe.Height, options.TargetResolution, options.BucketStep);
-            string rel = Path.GetRelativePath(inDir, file).Replace('\\', '/');
-
-            rawAccepted.Add(new CuratedCandidate(
-                file, rel, Path.GetExtension(file).TrimStart('.').ToLowerInvariant(),
-                probe.Format, probe.Width, probe.Height, bucket, sha, caption));
         }).ConfigureAwait(false);
 
         // Deterministic ordering + SHA-256 deduplication keeping highest-resolution copy
@@ -488,11 +499,15 @@ public static class DatasetFoundry
             kept.Add(cand);
         }
 
-        // Group by aspect bucket so every shard contains resolution-coherent batches!
-        var orderedForShards = kept
-            .OrderBy(c => c.Bucket, StringComparer.Ordinal)
-            .ThenBy(c => c.RelativePath, StringComparer.Ordinal)
-            .ToList();
+        // Deterministic seeded shuffle across all subfolders/buckets so every shard is a balanced mix
+        // (prevents domain/style clustering and shard-boundary loss cliffs during training).
+        var orderedForShards = new List<CuratedCandidate>(kept);
+        var shuffleRng = new Random(42);
+        for (int i = orderedForShards.Count - 1; i > 0; i--)
+        {
+            int j = shuffleRng.Next(i + 1);
+            (orderedForShards[i], orderedForShards[j]) = (orderedForShards[j], orderedForShards[i]);
+        }
 
         var bucketHist = new Dictionary<string, int>(StringComparer.Ordinal);
         int captionedCount = 0;
@@ -558,6 +573,29 @@ public static class DatasetFoundry
             shards.Add(new ShardFileInfo(shardName, count, shardLen, primaryBucket));
             shardIdx++;
             progress?.Report($"[Foundry] Packed {shardName} ({count:N0} samples, {CheckpointInspector.FormatBytes(shardLen)})");
+        }
+
+        // Clean up any stale higher-numbered shards or orphaned .tar.tmp.* files from previous runs.
+        int cleanedStale = 0;
+        foreach (string existing in Directory.EnumerateFiles(outDir, "shard-*.tar*"))
+        {
+            string name = Path.GetFileName(existing);
+            if (name.Contains(".tar.tmp.", StringComparison.OrdinalIgnoreCase))
+            {
+                try { File.Delete(existing); cleanedStale++; } catch { }
+                continue;
+            }
+            if (name.StartsWith("shard-", StringComparison.OrdinalIgnoreCase) &&
+                name.EndsWith(".tar", StringComparison.OrdinalIgnoreCase) &&
+                int.TryParse(name.AsSpan(6, name.Length - 10), System.Globalization.CultureInfo.InvariantCulture, out int oldIdx) &&
+                oldIdx >= shardIdx)
+            {
+                try { File.Delete(existing); cleanedStale++; } catch { }
+            }
+        }
+        if (cleanedStale > 0)
+        {
+            progress?.Report($"[Foundry] Removed {cleanedStale:N0} stale shard/temp file(s) from previous run.");
         }
 
         string manifestPath = Path.Combine(outDir, "dataset_manifest.json");

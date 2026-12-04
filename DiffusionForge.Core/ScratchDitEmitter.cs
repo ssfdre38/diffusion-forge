@@ -203,10 +203,11 @@ public static class ScratchDitEmitter
             import os
             import random
             import re
+            import signal
             import subprocess
             import tarfile
             import time
-            from collections import Counter
+            from collections import Counter, OrderedDict
             from dataclasses import asdict, dataclass
             from pathlib import Path
             from typing import Iterable, List, Optional, Tuple
@@ -663,45 +664,97 @@ public static class ScratchDitEmitter
                 return x
 
 
-            # ==================== UNLIMITED CONSTANT-RAM STREAMING LOADER ====================
+            # ==================== GRACEFUL STOP + GLOBAL-SHUFFLE STREAMING LOADER ====================
+
+            _STOP_REQUESTED = False
+
+
+            def _handle_stop_signal(signum, frame):
+                global _STOP_REQUESTED
+                _STOP_REQUESTED = True
+
+
+            for _sig_name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+                _sig = getattr(signal, _sig_name, None)
+                if _sig is not None:
+                    try:
+                        signal.signal(_sig, _handle_stop_signal)
+                    except Exception:
+                        pass
+
+
+            def _clear_stop_sentinel(out_dir: Path) -> None:
+                try:
+                    (out_dir / ".stop_requested").unlink(missing_ok=True)
+                except Exception:
+                    pass
+
+
+            def _should_stop(out_dir: Path) -> bool:
+                return _STOP_REQUESTED or (out_dir / ".stop_requested").exists()
+
 
             _IMG_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
             _SKIP_DIRS = {"#recycle", "#snapshot", "@eadir", "$recycle.bin", "system volume information", ".zfs", ".trash-1000"}
 
 
-            def _read_tar_shard(tar_path: Path) -> List[Tuple[bytes, str]]:
+            def _index_tar_headers(tar_path: Path) -> List[Tuple[int, int, str]]:
+                '''Scans POSIX ustar headers via O(1) seeks (reading ZERO image bytes) and returns
+                [(img_offset, img_size, caption_str), ...] for ~5MB global I.I.D. shuffling across all shards.'''
                 buckets = {}
-                with tarfile.open(tar_path, "r") as tf:
-                    for m in tf.getmembers():
-                        if not m.isfile():
-                            continue
-                        mp = Path(m.name)
+                file_len = tar_path.stat().st_size
+                with open(tar_path, "rb") as f:
+                    while f.tell() + 512 <= file_len:
+                        hdr = f.read(512)
+                        if len(hdr) < 512 or not any(hdr):
+                            break
+                        name = hdr[:100].split(b"\0", 1)[0].decode("utf-8", errors="ignore")
+                        size_raw = hdr[124:136].split(b"\0", 1)[0].strip()
+                        size = int(size_raw, 8) if size_raw else 0
+                        data_off = f.tell()
+                        padded = (size + 511) & ~511
+                        if size < 0 or data_off + size > file_len:
+                            break
+                        mp = Path(name)
                         ext = mp.suffix.lower()
-                        if ext not in _IMG_EXTS and ext != ".txt":
-                            continue
-                        f = tf.extractfile(m)
-                        if f is None:
-                            continue
-                        data = f.read()
-                        e = buckets.setdefault(mp.stem, {})
-                        if ext in _IMG_EXTS:
-                            e["img"] = data
+                        if ext in _IMG_EXTS and size > 0:
+                            e = buckets.setdefault(mp.stem, {})
+                            e["off"] = data_off
+                            e["sz"] = size
+                            f.seek(min(file_len, data_off + padded))
+                        elif ext == ".txt" and 0 < size <= 4 * 1024 * 1024:
+                            txt = f.read(size).decode("utf-8", errors="ignore").strip()
+                            e = buckets.setdefault(mp.stem, {})
+                            e["txt"] = txt
+                            rem = padded - size
+                            if rem > 0:
+                                f.seek(min(file_len, f.tell() + rem))
                         else:
-                            e["txt"] = data.decode("utf-8", errors="ignore").strip()
-                return [(buckets[k]["img"], buckets[k].get("txt", "")) for k in sorted(buckets.keys()) if "img" in buckets[k]]
+                            if padded > 0:
+                                f.seek(min(file_len, data_off + padded))
+                return [(buckets[k]["off"], buckets[k]["sz"], buckets[k].get("txt", "")) for k in sorted(buckets.keys()) if "off" in buckets[k]]
 
 
             class StreamingSampleLoader:
-                '''Streams unlimited datasets (10K to 10M+ images) in constant RAM:
-                1 .tar WebDataset shard at a time, or lazy on-demand raw file reads.'''
+                '''Streams unlimited datasets (10K to 10M+ images) in constant RAM with true global I.I.D.
+                cross-shard shuffling (no shard-boundary loss cliffs) using offset-indexed .tar seeks.'''
 
                 def __init__(self, shards_dir: str, raw_dir: str, rank: int = 0, world_size: int = 1):
                     self.tar_shards: List[Path] = []
+                    self.tar_index: List[Tuple[int, int, int, str]] = []
                     self.raw_files: List[Path] = []
                     if shards_dir and Path(shards_dir).exists():
                         all_tars = sorted(Path(shards_dir).glob("*.tar"))
                         self.all_tar_shards = all_tars
                         self.tar_shards = all_tars[rank::max(1, world_size)] or all_tars
+                        if self.tar_shards:
+                            if rank == 0:
+                                print(f"[Data] Indexing headers across {len(self.tar_shards):,} .tar shards (zero-copy seek, global cross-shard shuffle)...", flush=True)
+                            for s_idx, tp in enumerate(self.tar_shards):
+                                for off, sz, cap in _index_tar_headers(tp):
+                                    self.tar_index.append((s_idx, off, sz, cap))
+                            if rank == 0:
+                                print(f"[Data] Indexed {len(self.tar_index):,} samples across {len(self.tar_shards):,} shards for uniform I.I.D. batching.", flush=True)
                     else:
                         self.all_tar_shards = []
 
@@ -719,17 +772,16 @@ public static class ScratchDitEmitter
                         self.all_raw_files = []
 
                 def has_data(self) -> bool:
-                    return bool(self.tar_shards or self.raw_files)
+                    return bool(self.tar_index or self.raw_files)
 
                 def iter_all_captions(self) -> Iterable[str]:
-                    if self.all_tar_shards:
+                    if self.tar_index and len(self.tar_shards) == len(self.all_tar_shards):
+                        for _, _, _, cap in self.tar_index:
+                            yield cap
+                    elif self.all_tar_shards:
                         for tp in self.all_tar_shards:
-                            with tarfile.open(tp, "r") as tf:
-                                for m in tf.getmembers():
-                                    if m.isfile() and m.name.lower().endswith(".txt"):
-                                        f = tf.extractfile(m)
-                                        if f is not None:
-                                            yield f.read().decode("utf-8", errors="ignore").strip()
+                            for _, _, cap in _index_tar_headers(tp):
+                                yield cap
                     else:
                         for p in self.all_raw_files:
                             tp = p.with_suffix(".txt")
@@ -744,11 +796,37 @@ public static class ScratchDitEmitter
                             break
                     return caps
 
+                def _read_indexed_sample(self, open_files: OrderedDict, s_idx: int, off: int, sz: int, max_open: int = 16) -> bytes:
+                    fh = open_files.get(s_idx)
+                    if fh is None:
+                        while len(open_files) >= max_open:
+                            _, old_fh = open_files.popitem(last=False)
+                            try:
+                                old_fh.close()
+                            except Exception:
+                                pass
+                        fh = open(self.tar_shards[s_idx], "rb")
+                        open_files[s_idx] = fh
+                    else:
+                        open_files.move_to_end(s_idx)
+                    fh.seek(off)
+                    return fh.read(sz)
+
                 def iter_once(self) -> Iterable[Tuple[bytes, str]]:
-                    if self.tar_shards:
-                        for tp in self.tar_shards:
-                            for item in _read_tar_shard(tp):
-                                yield item
+                    if self.tar_index:
+                        open_files: OrderedDict = OrderedDict()
+                        try:
+                            for s_idx, off, sz, cap in self.tar_index:
+                                try:
+                                    yield self._read_indexed_sample(open_files, s_idx, off, sz), cap
+                                except Exception:
+                                    continue
+                        finally:
+                            for fh in open_files.values():
+                                try:
+                                    fh.close()
+                                except Exception:
+                                    pass
                     else:
                         for p in self.raw_files:
                             try:
@@ -761,36 +839,40 @@ public static class ScratchDitEmitter
                 def iter_batches(self, batch_size: int, seed: int = 42) -> Iterable[List[Tuple[bytes, str]]]:
                     py_rng = random.Random(seed)
                     buf: List[Tuple[bytes, str]] = []
-                    while True:
-                        if self.tar_shards:
-                            order = list(self.tar_shards)
-                            py_rng.shuffle(order)
-                            for s_idx, tp in enumerate(order, 1):
-                                if s_idx == 1:
-                                    print(f"[Data] Streaming shard {s_idx}/{len(order)}: {tp.name}...", flush=True)
-                                shard_items = _read_tar_shard(tp)
-                                if s_idx == 1:
-                                    print(f"[Data] Loaded {len(shard_items):,} samples from {tp.name}.", flush=True)
-                                py_rng.shuffle(shard_items)
-                                for item in shard_items:
-                                    buf.append(item)
+                    open_files: OrderedDict = OrderedDict()
+                    try:
+                        while True:
+                            if self.tar_index:
+                                order = list(range(len(self.tar_index)))
+                                py_rng.shuffle(order)
+                                for idx in order:
+                                    s_idx, off, sz, cap = self.tar_index[idx]
+                                    try:
+                                        buf.append((self._read_indexed_sample(open_files, s_idx, off, sz), cap))
+                                    except Exception:
+                                        continue
                                     if len(buf) >= batch_size:
                                         yield buf[:batch_size]
                                         buf = buf[batch_size:]
-                                del shard_items
-                        else:
-                            order = list(self.raw_files)
-                            py_rng.shuffle(order)
-                            for p in order:
-                                try:
-                                    tp = p.with_suffix(".txt")
-                                    cap = tp.read_text(encoding="utf-8", errors="ignore").strip() if tp.exists() else p.stem.replace("_", " ").replace("-", " ")
-                                    buf.append((p.read_bytes(), cap))
-                                except Exception:
-                                    continue
-                                if len(buf) >= batch_size:
-                                    yield buf[:batch_size]
-                                    buf = buf[batch_size:]
+                            else:
+                                order = list(self.raw_files)
+                                py_rng.shuffle(order)
+                                for p in order:
+                                    try:
+                                        tp = p.with_suffix(".txt")
+                                        cap = tp.read_text(encoding="utf-8", errors="ignore").strip() if tp.exists() else p.stem.replace("_", " ").replace("-", " ")
+                                        buf.append((p.read_bytes(), cap))
+                                    except Exception:
+                                        continue
+                                    if len(buf) >= batch_size:
+                                        yield buf[:batch_size]
+                                        buf = buf[batch_size:]
+                    finally:
+                        for fh in open_files.values():
+                            try:
+                                fh.close()
+                            except Exception:
+                                pass
 
 
             def sobel_edge_loss(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
@@ -846,6 +928,35 @@ public static class ScratchDitEmitter
 
             # ==================== PHASE 1: CLEAN-ROOM VAE ====================
 
+            def _save_vae(model, vae_cfg: CleanRoomVAEConfig, path: Path, model_name: str, step: int) -> None:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = path.with_suffix(".safetensors.tmp")
+                save_file(
+                    {k: v.detach().to("cpu", dtype=torch.float32).contiguous() for k, v in model.state_dict().items()},
+                    str(tmp),
+                    metadata={
+                        "modelspec.title": f"{model_name}_vae",
+                        "modelspec.architecture": "haven_vae",
+                        "diffusion.source_architecture": "HavenVae",
+                        "haven_vae.step": str(step),
+                        "haven_vae.config_json": json.dumps(vae_cfg.to_dict()),
+                    },
+                )
+                tmp.replace(path)
+
+
+            def _save_vae_checkpoint(model, opt, vae_cfg: CleanRoomVAEConfig, out_dir: Path, model_name: str, step: int) -> Path:
+                ckpt_path = out_dir / "checkpoints" / f"{model_name}_vae_step{step:07d}.safetensors"
+                latest_path = out_dir / f"{model_name}_vae_latest.safetensors"
+                _save_vae(model, vae_cfg, ckpt_path, model_name, step)
+                _save_vae(model, vae_cfg, latest_path, model_name, step)
+                opt_path = out_dir / "checkpoints" / f"{model_name}_vae_latest_opt.pt"
+                opt_tmp = opt_path.with_suffix(".pt.tmp")
+                torch.save({"step": step, "optimizer": opt.state_dict()}, opt_tmp)
+                opt_tmp.replace(opt_path)
+                return latest_path
+
+
             def run_phase_vae(args) -> None:
                 raw_cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
                 model_name = raw_cfg.get("model_name", "{{p.ModelName}}")
@@ -860,28 +971,53 @@ public static class ScratchDitEmitter
                     base_channels=int(raw_cfg.get("vae_base_channels", {{p.VaeBaseChannels}})),
                     downsample_factor=int(raw_cfg.get("vae_downsample_factor", {{p.EffectiveVaeDownsample}})),
                 )
+                out_dir = Path(args.output_dir)
+                out_dir.mkdir(parents=True, exist_ok=True)
+                _clear_stop_sentinel(out_dir)
+
                 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
                 model = CleanRoomVAE(vae_cfg).to(device)
                 opt = torch.optim.AdamW(model.parameters(), lr=base_lr, betas=(0.9, 0.99), weight_decay=1e-4)
+
+                start_step = 0
+                latest_vae = out_dir / f"{model_name}_vae_latest.safetensors"
+                resume_path = Path(args.resume_from) if (args.resume_from and Path(args.resume_from).exists()) else (latest_vae if (not args.synthetic and latest_vae.exists()) else None)
+                if resume_path is not None:
+                    with safe_open(str(resume_path), framework="pt", device="cpu") as sf:
+                        rmeta = sf.metadata() or {}
+                    model.load_state_dict(load_file(str(resume_path), device="cpu"), strict=True)
+                    start_step = int(rmeta.get("haven_vae.step", "0") or "0")
+                    opt_path = out_dir / "checkpoints" / f"{model_name}_vae_latest_opt.pt"
+                    if opt_path.exists():
+                        try:
+                            st = torch.load(opt_path, map_location="cpu", weights_only=False)
+                            opt.load_state_dict(st["optimizer"])
+                            if start_step == 0 and isinstance(st.get("step"), int):
+                                start_step = st["step"]
+                        except Exception:
+                            pass
+                    print(f"[VAE] Resumed from {resume_path.name} at step {start_step:,}/{max_steps:,}.", flush=True)
+
                 tf = build_tf(resolution)
                 loader = None if args.synthetic else StreamingSampleLoader(args.shards_dir, args.raw_dir)
                 if loader is not None and not loader.has_data():
                     raise RuntimeError("No training images found in --shards-dir or --raw-dir.")
-                batch_stream = iter(loader.iter_batches(batch_size, seed=args.seed)) if loader is not None else None
+                batch_stream = iter(loader.iter_batches(batch_size, seed=args.seed + start_step)) if loader is not None else None
 
-                emit_event({"event": "start", "phase": "vae", "params": model.count_parameters(), "total_steps": max_steps, "resolution": resolution})
+                emit_event({"event": "start", "phase": "vae", "params": model.count_parameters(), "total_steps": max_steps, "resolution": resolution, "step": start_step})
                 log_every = 1 if device.type == "cpu" else max(1, args.log_every)
+                vae_save_every = (min(args.save_every, 250) if device.type == "cpu" else min(args.save_every, 1000)) if args.save_every > 0 else 0
                 if device.type == "cpu":
-                    print(f"[Kernel] Device: CPU (no CUDA GPU) | VAE {model.count_parameters() / 1e6:.1f}M params | res={resolution}px | batch={batch_size} | logging every step.", flush=True)
+                    print(f"[Kernel] Device: CPU (no CUDA GPU) | VAE {model.count_parameters() / 1e6:.1f}M params | res={resolution}px | batch={batch_size} | auto-checkpoint every {vae_save_every} steps.", flush=True)
                 else:
-                    print(f"[Kernel] Device: CUDA ({torch.cuda.get_device_name(0)}) | VAE {model.count_parameters() / 1e6:.1f}M params | res={resolution}px | batch={batch_size}", flush=True)
-                out_dir = Path(args.output_dir)
-                out_dir.mkdir(parents=True, exist_ok=True)
+                    print(f"[Kernel] Device: CUDA ({torch.cuda.get_device_name(0)}) | VAE {model.count_parameters() / 1e6:.1f}M params | res={resolution}px | batch={batch_size} | auto-checkpoint every {vae_save_every} steps.", flush=True)
+
                 warmup = min(200, max(10, max_steps // 15))
                 t0 = time.time()
+                steps_this_run = 0
                 model.train()
 
-                for step in range(1, max_steps + 1):
+                for step in range(start_step + 1, max_steps + 1):
                     if args.synthetic:
                         x = torch.randn(batch_size, 3, resolution, resolution, device=device).clamp(-1.0, 1.0)
                     else:
@@ -906,10 +1042,22 @@ public static class ScratchDitEmitter
                     loss.backward()
                     torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                     opt.step()
+                    steps_this_run += 1
 
                     sp = save_grid(recon, out_dir / "samples" / f"vae_step_{step:06d}.png", pair_top=x) if (args.val_every > 0 and (step % args.val_every == 0 or step == max_steps)) else ""
-                    if step == 1 or step % log_every == 0 or step == max_steps or sp:
-                        emit_event({"event": "step", "phase": "vae", "stage": 0, "step": step, "total_steps": max_steps, "loss": round(float(loss.item()), 5), "lr": lr, "steps_per_sec": round(step / max(1e-3, time.time() - t0), 2), "sample_image": sp})
+                    if steps_this_run == 1 or step % log_every == 0 or step == max_steps or sp:
+                        emit_event({"event": "step", "phase": "vae", "stage": 0, "step": step, "total_steps": max_steps, "loss": round(float(loss.item()), 5), "lr": lr, "steps_per_sec": round(steps_this_run / max(1e-3, time.time() - t0), 2), "sample_image": sp})
+
+                    if vae_save_every > 0 and step % vae_save_every == 0 and step < max_steps:
+                        saved_p = _save_vae_checkpoint(model, opt, vae_cfg, out_dir, model_name, step)
+                        print(f"[VAE] Saved periodic checkpoint (step {step:,}/{max_steps:,}) -> {saved_p.name}", flush=True)
+
+                    if _should_stop(out_dir):
+                        saved_p = _save_vae_checkpoint(model, opt, vae_cfg, out_dir, model_name, step)
+                        _clear_stop_sentinel(out_dir)
+                        print(f"[VAE] Graceful stop: saved resumable checkpoint at step {step:,}/{max_steps:,} -> {saved_p}", flush=True)
+                        emit_event({"event": "stopped", "phase": "vae", "stage": 0, "step": step, "total_steps": max_steps, "checkpoint": str(saved_p.resolve())})
+                        return
 
                 model.eval()
                 with torch.no_grad():
@@ -933,7 +1081,7 @@ public static class ScratchDitEmitter
                     vae_cfg.scaling_factor = round(1.0 / max(0.05, sum(stds) / max(1, len(stds))), 6)
 
                 vae_path = out_dir / f"{model_name}_vae.safetensors"
-                save_file({k: v.detach().to("cpu", dtype=torch.float32).contiguous() for k, v in model.state_dict().items()}, str(vae_path), metadata={"modelspec.title": f"{model_name}_vae", "modelspec.architecture": "haven_vae", "diffusion.source_architecture": "HavenVae", "haven_vae.config_json": json.dumps(vae_cfg.to_dict())})
+                _save_vae(model, vae_cfg, vae_path, model_name, max_steps)
                 emit_event({"event": "done", "phase": "vae", "checkpoint": str(vae_path.resolve()), "scaling_factor": vae_cfg.scaling_factor})
 
 
@@ -959,10 +1107,23 @@ public static class ScratchDitEmitter
                 param_dtype = torch.bfloat16 if is_tpu else torch.float32
                 out_dir = Path(args.output_dir)
                 out_dir.mkdir(parents=True, exist_ok=True)
+                if rank == 0:
+                    _clear_stop_sentinel(out_dir)
 
                 model = HavenDiT(cfg).to(device=device, dtype=param_dtype)
-                if args.resume_from and Path(args.resume_from).exists():
-                    model.load_state_dict(load_file(args.resume_from, device="cpu"), strict=True)
+                start_step = 0
+                latest_dit = out_dir / "checkpoints" / f"{model_name}_s{args.stage}_latest_ema.safetensors"
+                dit_resume_path = Path(args.resume_from) if (args.resume_from and Path(args.resume_from).exists()) else (latest_dit if (not args.synthetic and latest_dit.exists()) else None)
+                resuming_same_stage = False
+                if dit_resume_path is not None:
+                    with safe_open(str(dit_resume_path), framework="pt", device="cpu") as sf:
+                        dmeta = sf.metadata() or {}
+                    model.load_state_dict(load_file(str(dit_resume_path), device="cpu"), strict=True)
+                    if int(dmeta.get("haven_dit.stage", "0") or "0") == args.stage:
+                        start_step = int(dmeta.get("haven_dit.step", "0") or "0")
+                        resuming_same_stage = True
+                    if rank == 0:
+                        print(f"[DiT S{args.stage}] Loaded weights from {dit_resume_path.name} (start_step={start_step:,}/{max_steps:,}).", flush=True)
                 ema_model = copy.deepcopy(model).eval()
                 ema_model.requires_grad_(False)
 
@@ -997,8 +1158,8 @@ public static class ScratchDitEmitter
 
                     text_cfg = CleanRoomTextConfig(vocab_size=len(tokenizer.vocab), hidden_dim=int(raw_cfg.get("cleanroom_text_dim", {{p.CleanRoomTextDim}})), depth=int(raw_cfg.get("cleanroom_text_depth", {{p.CleanRoomTextDepth}})), num_heads=int(raw_cfg.get("cleanroom_text_heads", {{p.CleanRoomTextHeads}})), max_tokens=cfg.max_text_tokens)
                     text_enc = CleanRoomTextEncoder(text_cfg).to(device=device, dtype=torch.float32)
-                    if args.resume_from:
-                        rtxt = Path(args.resume_from).with_name(Path(args.resume_from).name.replace("_ema.safetensors", "_text_ema.safetensors"))
+                    if dit_resume_path is not None:
+                        rtxt = dit_resume_path.with_name(dit_resume_path.name.replace("_ema.safetensors", "_text_ema.safetensors"))
                         if rtxt.exists():
                             text_enc.load_state_dict(load_file(str(rtxt), device="cpu"), strict=False)
                     ema_text = copy.deepcopy(text_enc).eval()
@@ -1009,8 +1170,15 @@ public static class ScratchDitEmitter
 
                 trainable = list(model.parameters()) + (list(text_enc.parameters()) if text_enc is not None else [])
                 opt = torch.optim.AdamW(trainable, lr=base_lr, betas=(0.9, 0.95), weight_decay={{wd}})
+                if resuming_same_stage:
+                    dit_opt_path = out_dir / "checkpoints" / f"{model_name}_s{args.stage}_latest_opt.pt"
+                    if dit_opt_path.exists():
+                        try:
+                            opt.load_state_dict(torch.load(dit_opt_path, map_location="cpu", weights_only=False)["optimizer"])
+                        except Exception:
+                            pass
                 tf = build_tf(resolution)
-                rng = torch.Generator().manual_seed(args.seed + rank * 997)
+                rng = torch.Generator().manual_seed(args.seed + start_step + rank * 997)
                 lat_side = max(cfg.patch_size, resolution // vae_down)
 
                 pt_shards = sorted(Path(args.latents_dir).glob("*.pt")) if (args.latents_dir and Path(args.latents_dir).exists()) else []
@@ -1027,17 +1195,19 @@ public static class ScratchDitEmitter
 
                 batch_iter = _pt_iter() if (not is_cleanroom and not args.synthetic and pt_shards) else None
                 if rank == 0:
-                    emit_event({"event": "start", "phase": "dit", "stage": args.stage, "params": model.count_parameters(), "total_steps": max_steps, "resolution": resolution})
+                    emit_event({"event": "start", "phase": "dit", "stage": args.stage, "params": model.count_parameters(), "total_steps": max_steps, "resolution": resolution, "step": start_step})
                     if device.type == "cpu":
                         print(f"[Kernel] Device: CPU (no CUDA GPU) | DiT {model.count_parameters() / 1e6:.1f}M params | res={resolution}px | batch={batch_size}x{grad_accum} | logging every step.", flush=True)
                 dit_log_every = 1 if (not is_tpu and device.type == "cpu") else max(1, args.log_every)
+                dit_save_every = (min(args.save_every, 250) if (not is_tpu and device.type == "cpu") else args.save_every) if args.save_every > 0 else 0
 
                 model.train()
                 if text_enc is not None:
                     text_enc.train()
                 t0 = time.time()
+                steps_this_run = 0
 
-                for step in range(1, max_steps + 1):
+                for step in range(start_step + 1, max_steps + 1):
                     lr = cosine_lr(step - 1, max_steps, base_lr, warmup)
                     for pg in opt.param_groups:
                         pg["lr"] = lr
@@ -1098,6 +1268,7 @@ public static class ScratchDitEmitter
                     update_ema(ema_model, model, {{emaDecay}})
                     if ema_text is not None and text_enc is not None:
                         update_ema(ema_text, text_enc, {{emaDecay}})
+                    steps_this_run += 1
 
                     sp = ""
                     if rank == 0 and args.val_every > 0 and (step % args.val_every == 0 or step == max_steps) and vae is not None and ema_text is not None and tokenizer is not None:
@@ -1107,13 +1278,33 @@ public static class ScratchDitEmitter
                             lat_out = sample_rectified_flow(ema_model, (len(val_prompts[:4]), cfg.latent_channels, lat_side, lat_side), ve, cond_mask=vm.to(device))
                             sp = save_grid(vae.decode(lat_out.float()), out_dir / "samples" / f"dit_s{args.stage}_step_{step:06d}.png")
 
-                    if rank == 0 and (step == 1 or step % dit_log_every == 0 or step == max_steps or sp):
-                        emit_event({"event": "step", "phase": "dit", "stage": args.stage, "step": step, "total_steps": max_steps, "loss": round(accum_loss, 5), "lr": lr, "steps_per_sec": round(step / max(1e-3, time.time() - t0), 2), "sample_image": sp})
+                    if rank == 0 and (steps_this_run == 1 or step % dit_log_every == 0 or step == max_steps or sp):
+                        emit_event({"event": "step", "phase": "dit", "stage": args.stage, "step": step, "total_steps": max_steps, "loss": round(accum_loss, 5), "lr": lr, "steps_per_sec": round(steps_this_run / max(1e-3, time.time() - t0), 2), "sample_image": sp})
 
-                    if rank == 0 and args.save_every > 0 and step % args.save_every == 0:
+                    if rank == 0 and dit_save_every > 0 and step % dit_save_every == 0 and step < max_steps:
                         _save_dit(ema_model, cfg, out_dir / "checkpoints" / f"{model_name}_s{args.stage}_step{step:07d}_ema.safetensors", model_name, step, args.stage)
+                        _save_dit(ema_model, cfg, latest_dit, model_name, step, args.stage)
                         if ema_text is not None and text_cfg is not None:
                             _save_text(ema_text, text_cfg, out_dir / "checkpoints" / f"{model_name}_s{args.stage}_step{step:07d}_text_ema.safetensors", model_name)
+                            _save_text(ema_text, text_cfg, out_dir / "checkpoints" / f"{model_name}_s{args.stage}_latest_text_ema.safetensors", model_name)
+                        opt_p = out_dir / "checkpoints" / f"{model_name}_s{args.stage}_latest_opt.pt"
+                        opt_t = opt_p.with_suffix(".pt.tmp")
+                        torch.save({"step": step, "optimizer": opt.state_dict()}, opt_t)
+                        opt_t.replace(opt_p)
+
+                    if not is_tpu and _should_stop(out_dir):
+                        if rank == 0:
+                            _save_dit(ema_model, cfg, latest_dit, model_name, step, args.stage)
+                            if ema_text is not None and text_cfg is not None:
+                                _save_text(ema_text, text_cfg, out_dir / "checkpoints" / f"{model_name}_s{args.stage}_latest_text_ema.safetensors", model_name)
+                            opt_p = out_dir / "checkpoints" / f"{model_name}_s{args.stage}_latest_opt.pt"
+                            opt_t = opt_p.with_suffix(".pt.tmp")
+                            torch.save({"step": step, "optimizer": opt.state_dict()}, opt_t)
+                            opt_t.replace(opt_p)
+                            _clear_stop_sentinel(out_dir)
+                            print(f"[DiT S{args.stage}] Graceful stop: saved resumable checkpoint at step {step:,}/{max_steps:,} -> {latest_dit}", flush=True)
+                            emit_event({"event": "stopped", "phase": "dit", "stage": args.stage, "step": step, "total_steps": max_steps, "checkpoint": str(latest_dit.resolve())})
+                        return
 
                 if is_tpu:
                     xm.rendezvous("haven_dit_done")

@@ -165,6 +165,14 @@ public static class TestRunner
         File.WriteAllBytes(Path.Combine(rawDir, "e_corrupt.png"), BuildMinimalPng(512, 512, includeIend: false, tagByte: 4));
         File.WriteAllBytes(Path.Combine(rawDir, "f_anim.gif"), Encoding.ASCII.GetBytes("GIF89a\x01\x00\x01\x00\x00\x00\x00;"));
 
+        // Plant stale higher-numbered shard + orphaned .tmp file to verify automatic stale cleanup.
+        Directory.CreateDirectory(shardsDir);
+        string staleShard = Path.Combine(shardsDir, "shard-000099.tar");
+        string staleTmp = Path.Combine(shardsDir, "shard-000001.tar.tmp.deadbeef");
+        File.WriteAllBytes(staleShard, [0x01, 0x02]);
+        File.WriteAllBytes(staleTmp, [0x03, 0x04]);
+
+        var progressLines = new List<string>();
         var summary = await DatasetFoundry.CurateAndShardAsync(new DatasetFoundryOptions
         {
             InputDirectory = rawDir,
@@ -173,8 +181,9 @@ public static class TestRunner
             MinShortSide = 128,
             SamplesPerShard = 10,
             DeduplicateSha256 = true
-        });
+        }, new Progress<string>(msg => { lock (progressLines) progressLines.Add(msg); }));
 
+        Assert(!File.Exists(staleShard) && !File.Exists(staleTmp), "Expected stale higher-numbered shard and .tmp file to be cleaned up");
         Assert(summary.TotalFilesScanned == 6, $"Expected 6 scanned, got {summary.TotalFilesScanned}");
         Assert(summary.KeptSamples == 2, $"Expected 2 kept samples, got {summary.KeptSamples}");
         Assert(summary.RejectedDuplicates == 1, $"Expected 1 duplicate rejected, got {summary.RejectedDuplicates}");
@@ -343,6 +352,11 @@ public static class TestRunner
         Assert(Path.IsPathRooted(ev!.SampleImagePath) && ev.SampleImagePath.EndsWith("s1.png"),
             $"Expected relative sample_image resolved to absolute path, got '{ev.SampleImagePath}'");
         Assert(FoundryRuntime.TryParseTelemetryLine("regular log output") is null, "Non-telemetry line must return null");
+
+        string stopLine = """@@FORGE_JSON {"event":"stopped","phase":"vae","stage":0,"step":125,"total_steps":1000,"checkpoint":"out/my_model_vae_latest.safetensors"}""";
+        var stopEv = FoundryRuntime.TryParseTelemetryLine(stopLine, Path.GetTempPath());
+        Assert(stopEv is not null && stopEv.EventType == "stopped" && stopEv.Phase == "vae" && stopEv.Step == 125 && Path.IsPathRooted(stopEv.CheckpointPath),
+            "Failed to parse graceful-stop telemetry event");
     }
 
     private static void TestModelPackager(string root)

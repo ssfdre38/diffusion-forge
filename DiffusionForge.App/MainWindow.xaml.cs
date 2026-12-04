@@ -35,6 +35,9 @@ public partial class MainWindow : Window
     private CancellationTokenSource? _trainCts;
     private CancellationTokenSource? _thumbCts;
     private CancellationTokenSource? _captionCts;
+    private string _activeTrainProjectDir = "";
+    private bool _gracefulStopRequested;
+    private bool _lastTrainStoppedCleanly;
     private string? _lastDetectedVlmSummary;
     private DiffusionForgeApiServer? _apiServer;
 
@@ -693,6 +696,7 @@ public partial class MainWindow : Window
             SetStatus("Auditing & packing training images into POSIX .tar shards...", "#06B6D4");
             var progress = new Progress<string>(msg =>
             {
+                if (ImagesLogBox.Text.Length > 140_000) ImagesLogBox.Text = ImagesLogBox.Text[^70_000..];
                 ImagesLogBox.AppendText(msg + Environment.NewLine);
                 ImagesLogBox.ScrollToEnd();
             });
@@ -993,6 +997,7 @@ public partial class MainWindow : Window
 
             var progress = new Progress<string>(msg =>
             {
+                if (ImagesLogBox.Text.Length > 140_000) ImagesLogBox.Text = ImagesLogBox.Text[^70_000..];
                 ImagesLogBox.AppendText(msg + Environment.NewLine);
                 ImagesLogBox.ScrollToEnd();
             });
@@ -1068,7 +1073,11 @@ public partial class MainWindow : Window
         TrainProgressBar.Value = 0;
         LiveStepLbl.Text = "Preparing...";
         StartTrainBtn.IsEnabled = false;
+        StopTrainBtn.Content = "Stop";
         StopTrainBtn.IsEnabled = true;
+        _activeTrainProjectDir = projDir;
+        _gracefulStopRequested = false;
+        _lastTrainStoppedCleanly = false;
         _trainCts = new CancellationTokenSource();
         var token = _trainCts.Token;
         SetStatus($"Preparing & starting training ({phase})...", "#06B6D4");
@@ -1109,14 +1118,21 @@ public partial class MainWindow : Window
             }, log, telemetry, token);
 
             RefreshCheckpointsList();
-            SetStatus(rc == 0
-                ? "Training complete! Jump to Step 4 (Generate & Test) or Step 5 (Package & Export)."
-                : $"Training exited with code {rc}.", rc == 0 ? "#10B981" : "#F59E0B");
+            if (_lastTrainStoppedCleanly)
+            {
+                SetStatus("Training paused cleanly — resumable checkpoint saved! Click Start Training to resume.", "#F59E0B");
+            }
+            else
+            {
+                SetStatus(rc == 0
+                    ? "Training complete! Jump to Step 4 (Generate & Test) or Step 5 (Package & Export)."
+                    : $"Training exited with code {rc}.", rc == 0 ? "#10B981" : "#F59E0B");
+            }
         }
         catch (OperationCanceledException)
         {
-            TrainLogBox.AppendText("\n[Train] Stopped by user.\n");
-            SetStatus("Training stopped by user.", "#F59E0B");
+            TrainLogBox.AppendText("\n[Train] Force-stopped by user.\n");
+            SetStatus("Training force-stopped by user.", "#F59E0B");
         }
         catch (Exception ex)
         {
@@ -1126,30 +1142,51 @@ public partial class MainWindow : Window
         finally
         {
             StartTrainBtn.IsEnabled = true;
+            StopTrainBtn.Content = "Stop";
             StopTrainBtn.IsEnabled = false;
+            _gracefulStopRequested = false;
             _trainCts?.Dispose();
             _trainCts = null;
         }
     }
 
-    private void StopTrain_Click(object sender, RoutedEventArgs e) => _trainCts?.Cancel();
+    private void StopTrain_Click(object sender, RoutedEventArgs e)
+    {
+        if (!_gracefulStopRequested)
+        {
+            _gracefulStopRequested = true;
+            FoundryRuntime.RequestGracefulStop(_activeTrainProjectDir);
+            StopTrainBtn.Content = "Force Kill";
+            TrainLogBox.AppendText("\n[Train] Graceful stop requested — finishing current step & saving resumable checkpoint (click 'Force Kill' to abort immediately)...\n");
+            TrainLogBox.ScrollToEnd();
+            SetStatus("Saving resumable checkpoint after current step (click Force Kill to abort immediately)...", "#F59E0B");
+        }
+        else
+        {
+            _trainCts?.Cancel();
+        }
+    }
 
     private void HandleTelemetry(TrainingTelemetryEvent ev)
     {
+        string tag = ev.Phase.ToUpperInvariant() + (ev.Stage > 0 ? $" S{ev.Stage}" : "");
         if (ev.EventType == "start")
         {
-            string tag = ev.Phase.ToUpperInvariant() + (ev.Stage > 0 ? $" S{ev.Stage}" : "");
-            LiveStepLbl.Text = $"{tag} 0/{ev.TotalSteps:N0}";
-            TrainProgressBar.Value = 0;
+            LiveStepLbl.Text = $"{tag} {ev.Step:N0}/{ev.TotalSteps:N0}";
+            TrainProgressBar.Value = ev.TotalSteps > 0 ? Math.Clamp(100.0 * ev.Step / ev.TotalSteps, 0, 100) : 0;
+            SetStatus($"Training {tag} ({ev.Step:N0}/{ev.TotalSteps:N0} steps)...", "#06B6D4");
         }
         else if (ev.EventType == "step")
         {
-            string tag = ev.Phase.ToUpperInvariant() + (ev.Stage > 0 ? $" S{ev.Stage}" : "");
             LiveStepLbl.Text = $"{tag} {ev.Step:N0}/{ev.TotalSteps:N0}";
             LiveLossLbl.Text = $"{ev.Loss:0.00000}";
             LiveSpeedLbl.Text = $"{ev.StepsPerSec:0.00} step/s";
             LiveLrLbl.Text = $"{ev.LearningRate:0.##E-0}";
             if (ev.TotalSteps > 0) TrainProgressBar.Value = Math.Clamp(100.0 * ev.Step / ev.TotalSteps, 0, 100);
+            if (!_gracefulStopRequested)
+            {
+                SetStatus($"Training {tag} — step {ev.Step:N0}/{ev.TotalSteps:N0} | loss {ev.Loss:0.00000} | {ev.StepsPerSec:0.00} step/s", "#10B981");
+            }
 
             if (ev.Loss > 0 && double.IsFinite(ev.Loss))
             {
@@ -1165,10 +1202,17 @@ public partial class MainWindow : Window
                 SamplePreviewTitle.Text = $"LIVE SAMPLE — {tag} STEP {ev.Step:N0}";
             }
         }
+        else if (ev.EventType == "stopped")
+        {
+            _lastTrainStoppedCleanly = true;
+            LiveStepLbl.Text = $"{tag} PAUSED ({ev.Step:N0})";
+            SetStatus($"{tag} paused cleanly at step {ev.Step:N0}/{ev.TotalSteps:N0} — checkpoint saved.", "#F59E0B");
+        }
         else if (ev.EventType == "done")
         {
             TrainProgressBar.Value = 100;
             LiveStepLbl.Text = $"{ev.Phase.ToUpperInvariant()} DONE";
+            SetStatus($"{tag} complete!", "#10B981");
         }
     }
 
