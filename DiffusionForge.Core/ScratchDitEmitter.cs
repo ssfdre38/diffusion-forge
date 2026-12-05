@@ -197,6 +197,7 @@ public static class ScratchDitEmitter
 
             import argparse
             import copy
+            import gc
             import io
             import json
             import math
@@ -1002,82 +1003,137 @@ public static class ScratchDitEmitter
                 loader = None if args.synthetic else StreamingSampleLoader(args.shards_dir, args.raw_dir)
                 if loader is not None and not loader.has_data():
                     raise RuntimeError("No training images found in --shards-dir or --raw-dir.")
-                batch_stream = iter(loader.iter_batches(batch_size, seed=args.seed + start_step)) if loader is not None else None
+
+                # Micro-batch gradient accumulation: CleanRoomVAE uses per-sample GroupNorm (zero BatchNorm),
+                # so splitting batch=8 into 4x micro_batch=2 gives identical gradients at ~4x-8x lower peak RAM/VRAM!
+                if device.type == "cpu" and resolution >= 512:
+                    micro_bs = 1
+                elif device.type == "cpu" or resolution >= 256:
+                    micro_bs = min(batch_size, 2)
+                else:
+                    micro_bs = batch_size
+                vae_grad_accum = max(1, (batch_size + micro_bs - 1) // micro_bs)
+                batch_stream = iter(loader.iter_batches(micro_bs, seed=args.seed + start_step)) if loader is not None else None
 
                 emit_event({"event": "start", "phase": "vae", "params": model.count_parameters(), "total_steps": max_steps, "resolution": resolution, "step": start_step})
                 log_every = 1 if device.type == "cpu" else max(1, args.log_every)
                 vae_save_every = (min(args.save_every, 250) if device.type == "cpu" else min(args.save_every, 1000)) if args.save_every > 0 else 0
                 if device.type == "cpu":
-                    print(f"[Kernel] Device: CPU (no CUDA GPU) | VAE {model.count_parameters() / 1e6:.1f}M params | res={resolution}px | batch={batch_size} | auto-checkpoint every {vae_save_every} steps.", flush=True)
+                    print(f"[Kernel] Device: CPU (no CUDA GPU) | VAE {model.count_parameters() / 1e6:.1f}M params | res={resolution}px | batch={micro_bs}x{vae_grad_accum} (eff {micro_bs * vae_grad_accum}) | auto-checkpoint every {vae_save_every} steps.", flush=True)
                 else:
-                    print(f"[Kernel] Device: CUDA ({torch.cuda.get_device_name(0)}) | VAE {model.count_parameters() / 1e6:.1f}M params | res={resolution}px | batch={batch_size} | auto-checkpoint every {vae_save_every} steps.", flush=True)
+                    print(f"[Kernel] Device: CUDA ({torch.cuda.get_device_name(0)}) | VAE {model.count_parameters() / 1e6:.1f}M params | res={resolution}px | batch={micro_bs}x{vae_grad_accum} (eff {micro_bs * vae_grad_accum}) | auto-checkpoint every {vae_save_every} steps.", flush=True)
 
                 warmup = min(200, max(10, max_steps // 15))
                 t0 = time.time()
                 steps_this_run = 0
+                last_completed_step = start_step
                 model.train()
 
-                for step in range(start_step + 1, max_steps + 1):
-                    if args.synthetic:
-                        x = torch.randn(batch_size, 3, resolution, resolution, device=device).clamp(-1.0, 1.0)
-                    else:
-                        decoded = []
-                        while len(decoded) < batch_size:
-                            for b, _ in next(batch_stream):
-                                try:
-                                    decoded.append(tf(Image.open(io.BytesIO(b)).convert("RGB")))
-                                    if len(decoded) >= batch_size:
-                                        break
-                                except Exception:
-                                    continue
-                        x = torch.stack(decoded).to(device)
-                    lr = cosine_lr(step - 1, max_steps, base_lr, warmup)
-                    for pg in opt.param_groups:
-                        pg["lr"] = lr
-                    opt.zero_grad(set_to_none=True)
-                    recon, mu, logvar = model(x)
-                    r_loss = F.l1_loss(recon, x) + 0.5 * F.mse_loss(recon, x) + 0.2 * sobel_edge_loss(recon, x)
-                    kl = -0.5 * torch.mean(1.0 + logvar - mu.pow(2) - logvar.exp())
-                    loss = r_loss + kl_weight * min(1.0, float(step) / float(max(1, warmup * 2))) * kl
-                    loss.backward()
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-                    opt.step()
-                    steps_this_run += 1
+                try:
+                    for step in range(start_step + 1, max_steps + 1):
+                        lr = cosine_lr(step - 1, max_steps, base_lr, warmup)
+                        for pg in opt.param_groups:
+                            pg["lr"] = lr
+                        opt.zero_grad(set_to_none=True)
 
-                    sp = save_grid(recon, out_dir / "samples" / f"vae_step_{step:06d}.png", pair_top=x) if (args.val_every > 0 and (step % args.val_every == 0 or step == max_steps)) else ""
-                    if steps_this_run == 1 or step % log_every == 0 or step == max_steps or sp:
-                        emit_event({"event": "step", "phase": "vae", "stage": 0, "step": step, "total_steps": max_steps, "loss": round(float(loss.item()), 5), "lr": lr, "steps_per_sec": round(steps_this_run / max(1e-3, time.time() - t0), 2), "sample_image": sp})
+                        want_sample = args.val_every > 0 and (step % args.val_every == 0 or step == max_steps)
+                        sample_x_chunks, sample_r_chunks = [], []
+                        accum_loss = 0.0
+                        kl_scale = kl_weight * min(1.0, float(step) / float(max(1, warmup * 2)))
 
-                    if vae_save_every > 0 and step % vae_save_every == 0 and step < max_steps:
-                        saved_p = _save_vae_checkpoint(model, opt, vae_cfg, out_dir, model_name, step)
-                        print(f"[VAE] Saved periodic checkpoint (step {step:,}/{max_steps:,}) -> {saved_p.name}", flush=True)
+                        for _ in range(vae_grad_accum):
+                            if args.synthetic:
+                                x = torch.randn(micro_bs, 3, resolution, resolution, device=device).clamp(-1.0, 1.0)
+                            else:
+                                decoded = []
+                                while len(decoded) < micro_bs:
+                                    for b, _ in next(batch_stream):
+                                        try:
+                                            with Image.open(io.BytesIO(b)) as im:
+                                                decoded.append(tf(im.convert("RGB")))
+                                            if len(decoded) >= micro_bs:
+                                                break
+                                        except Exception:
+                                            continue
+                                x = torch.stack(decoded).to(device)
+                                del decoded
 
-                    if _should_stop(out_dir):
-                        saved_p = _save_vae_checkpoint(model, opt, vae_cfg, out_dir, model_name, step)
-                        _clear_stop_sentinel(out_dir)
-                        print(f"[VAE] Graceful stop: saved resumable checkpoint at step {step:,}/{max_steps:,} -> {saved_p}", flush=True)
-                        emit_event({"event": "stopped", "phase": "vae", "stage": 0, "step": step, "total_steps": max_steps, "checkpoint": str(saved_p.resolve())})
-                        return
+                            recon, mu, logvar = model(x)
+                            r_loss = F.l1_loss(recon, x) + 0.5 * F.mse_loss(recon, x) + 0.2 * sobel_edge_loss(recon, x)
+                            kl = -0.5 * torch.mean(1.0 + logvar - mu.pow(2) - logvar.exp())
+                            loss = (r_loss + kl_scale * kl) / float(vae_grad_accum)
+                            loss.backward()
+                            accum_loss += float(loss.detach().cpu().item())
+
+                            if want_sample and sum(t.shape[0] for t in sample_x_chunks) < 4:
+                                sample_x_chunks.append(x.detach().cpu())
+                                sample_r_chunks.append(recon.detach().cpu())
+
+                            del x, recon, mu, logvar, r_loss, kl, loss
+
+                        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                        opt.step()
+                        opt.zero_grad(set_to_none=True)
+                        steps_this_run += 1
+                        last_completed_step = step
+
+                        sp = ""
+                        if want_sample and sample_x_chunks:
+                            sp = save_grid(torch.cat(sample_r_chunks, dim=0), out_dir / "samples" / f"vae_step_{step:06d}.png", pair_top=torch.cat(sample_x_chunks, dim=0))
+                        del sample_x_chunks, sample_r_chunks
+
+                        if steps_this_run == 1 or step % log_every == 0 or step == max_steps or sp:
+                            emit_event({"event": "step", "phase": "vae", "stage": 0, "step": step, "total_steps": max_steps, "loss": round(accum_loss, 5), "lr": lr, "steps_per_sec": round(steps_this_run / max(1e-3, time.time() - t0), 2), "sample_image": sp})
+
+                        if steps_this_run % 25 == 0:
+                            gc.collect()
+                            if device.type == "cuda":
+                                torch.cuda.empty_cache()
+
+                        if vae_save_every > 0 and step % vae_save_every == 0 and step < max_steps:
+                            saved_p = _save_vae_checkpoint(model, opt, vae_cfg, out_dir, model_name, step)
+                            print(f"[VAE] Saved periodic checkpoint (step {step:,}/{max_steps:,}) -> {saved_p.name}", flush=True)
+
+                        if _should_stop(out_dir):
+                            saved_p = _save_vae_checkpoint(model, opt, vae_cfg, out_dir, model_name, step)
+                            _clear_stop_sentinel(out_dir)
+                            print(f"[VAE] Graceful stop: saved resumable checkpoint at step {step:,}/{max_steps:,} -> {saved_p}", flush=True)
+                            emit_event({"event": "stopped", "phase": "vae", "stage": 0, "step": step, "total_steps": max_steps, "checkpoint": str(saved_p.resolve())})
+                            return
+                except RuntimeError as oom_ex:
+                    if "memory" in str(oom_ex).lower() and last_completed_step > start_step:
+                        sample_x_chunks.clear()
+                        sample_r_chunks.clear()
+                        opt.zero_grad(set_to_none=True)
+                        gc.collect()
+                        if device.type == "cuda":
+                            torch.cuda.empty_cache()
+                        saved_p = _save_vae_checkpoint(model, opt, vae_cfg, out_dir, model_name, last_completed_step)
+                        print(f"[VAE OOM Rescue] Saved resumable checkpoint at step {last_completed_step:,}/{max_steps:,} -> {saved_p}", flush=True)
+                    raise
 
                 model.eval()
                 with torch.no_grad():
                     stds = []
                     for _ in range(8):
                         if args.synthetic:
-                            x = torch.randn(batch_size, 3, resolution, resolution, device=device).clamp(-1.0, 1.0)
+                            x = torch.randn(micro_bs, 3, resolution, resolution, device=device).clamp(-1.0, 1.0)
                         else:
                             decoded = []
-                            while len(decoded) < batch_size:
+                            while len(decoded) < micro_bs:
                                 for b, _ in next(batch_stream):
                                     try:
-                                        decoded.append(tf(Image.open(io.BytesIO(b)).convert("RGB")))
-                                        if len(decoded) >= batch_size:
+                                        with Image.open(io.BytesIO(b)) as im:
+                                            decoded.append(tf(im.convert("RGB")))
+                                        if len(decoded) >= micro_bs:
                                             break
                                     except Exception:
                                         continue
                             x = torch.stack(decoded).to(device)
+                            del decoded
                         mu, _ = model.encode_moments(x)
                         stds.append(float(mu.float().std().item()))
+                        del x, mu
                     vae_cfg.scaling_factor = round(1.0 / max(0.05, sum(stds) / max(1, len(stds))), 6)
 
                 vae_path = out_dir / f"{model_name}_vae.safetensors"
@@ -1099,6 +1155,10 @@ public static class ScratchDitEmitter
                 max_steps = args.max_steps or int(spec["steps"])
                 batch_size = args.batch_size or int(spec["micro_batch_size"])
                 grad_accum = args.grad_accum or int(spec["grad_accum"])
+                if not is_tpu and device.type == "cpu" and batch_size > 2:
+                    eff_total = batch_size * grad_accum
+                    batch_size = 1 if resolution >= 512 else 2
+                    grad_accum = max(1, (eff_total + batch_size - 1) // batch_size)
                 base_lr = args.lr or float(spec["learning_rate"])
                 vae_down = int(raw_cfg.get("vae_downsample_factor", {{p.EffectiveVaeDownsample}}))
                 warmup = min(500, max(10, max_steps // 20))
@@ -1206,105 +1266,133 @@ public static class ScratchDitEmitter
                     text_enc.train()
                 t0 = time.time()
                 steps_this_run = 0
+                last_completed_step = start_step
 
-                for step in range(start_step + 1, max_steps + 1):
-                    lr = cosine_lr(step - 1, max_steps, base_lr, warmup)
-                    for pg in opt.param_groups:
-                        pg["lr"] = lr
-                    opt.zero_grad(set_to_none=True)
-                    accum_loss = 0.0
+                try:
+                    for step in range(start_step + 1, max_steps + 1):
+                        lr = cosine_lr(step - 1, max_steps, base_lr, warmup)
+                        for pg in opt.param_groups:
+                            pg["lr"] = lr
+                        opt.zero_grad(set_to_none=True)
+                        accum_loss = 0.0
 
-                    for _ in range(grad_accum):
-                        if args.synthetic:
-                            x0 = torch.randn(batch_size, cfg.latent_channels, lat_side, lat_side, device=device, dtype=param_dtype)
-                            txt = torch.randn(batch_size, cfg.max_text_tokens, cfg.text_dim, device=device, dtype=param_dtype)
-                            msk = torch.ones(batch_size, cfg.max_text_tokens, device=device, dtype=torch.bool)
-                        elif is_cleanroom and vae is not None and text_enc is not None and tokenizer is not None and clean_stream is not None:
-                            px_list, cap_list = [], []
-                            while len(px_list) < batch_size:
-                                for b, c in next(clean_stream):
-                                    try:
-                                        px_list.append(tf(Image.open(io.BytesIO(b)).convert("RGB")))
-                                        cap_list.append(c)
-                                        if len(px_list) >= batch_size:
-                                            break
-                                    except Exception:
-                                        continue
-                            px = torch.stack(px_list).to(device=device, dtype=torch.float32)
-                            with torch.no_grad():
-                                x0 = vae.encode(px, sample=True).to(dtype=param_dtype)
-                            ids, msk = tokenizer.encode_batch(cap_list, cfg.max_text_tokens)
-                            ids, msk = ids.to(device), msk.to(device)
-                            txt = text_enc(ids, msk).to(dtype=param_dtype)
+                        for _ in range(grad_accum):
+                            if args.synthetic:
+                                x0 = torch.randn(batch_size, cfg.latent_channels, lat_side, lat_side, device=device, dtype=param_dtype)
+                                txt = torch.randn(batch_size, cfg.max_text_tokens, cfg.text_dim, device=device, dtype=param_dtype)
+                                msk = torch.ones(batch_size, cfg.max_text_tokens, device=device, dtype=torch.bool)
+                            elif is_cleanroom and vae is not None and text_enc is not None and tokenizer is not None and clean_stream is not None:
+                                px_list, cap_list = [], []
+                                while len(px_list) < batch_size:
+                                    for b, c in next(clean_stream):
+                                        try:
+                                            with Image.open(io.BytesIO(b)) as im:
+                                                px_list.append(tf(im.convert("RGB")))
+                                            cap_list.append(c)
+                                            if len(px_list) >= batch_size:
+                                                break
+                                        except Exception:
+                                            continue
+                                px = torch.stack(px_list).to(device=device, dtype=torch.float32)
+                                del px_list
+                                with torch.no_grad():
+                                    x0 = vae.encode(px, sample=True).to(dtype=param_dtype)
+                                del px
+                                ids, msk = tokenizer.encode_batch(cap_list, cfg.max_text_tokens)
+                                del cap_list
+                                ids, msk = ids.to(device), msk.to(device)
+                                txt = text_enc(ids, msk).to(dtype=param_dtype)
+                                del ids
+                            else:
+                                x0, txt, msk = next(batch_iter)
+                                x0, txt, msk = x0.to(device=device, dtype=param_dtype), txt.to(device=device, dtype=param_dtype), msk.to(device=device)
+
+                            drop = torch.rand(x0.shape[0], device=device) < {{cfgDrop}}
+                            if drop.any():
+                                txt, msk = txt.clone(), msk.clone()
+                                txt[drop] = 0
+                                msk[drop] = False
+
+                            t = torch.sigmoid(torch.randn(x0.shape[0], device=device, dtype=torch.float32) * {{lnStd}} + {{lnMean}}).clamp(1e-4, 1.0 - 1e-4)
+                            tv = t.view(-1, 1, 1, 1)
+                            eps = torch.randn_like(x0, dtype=torch.float32)
+                            x_t = ((1.0 - tv) * x0.float() + tv * eps).to(param_dtype)
+                            v_target = eps - x0.float()
+
+                            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(not is_tpu and device.type == "cuda")):
+                                v_pred = model(x_t, t, txt, msk)
+                            loss = F.mse_loss(v_pred.float(), v_target) / float(grad_accum)
+                            loss.backward()
+                            accum_loss += float(loss.detach().cpu().item())
+                            del x0, txt, msk, drop, t, tv, eps, x_t, v_target, v_pred, loss
+
+                        torch.nn.utils.clip_grad_norm_(trainable, {{clipNorm}})
+                        if is_tpu:
+                            xm.optimizer_step(opt)
+                            xm.mark_step()
                         else:
-                            x0, txt, msk = next(batch_iter)
-                            x0, txt, msk = x0.to(device=device, dtype=param_dtype), txt.to(device=device, dtype=param_dtype), msk.to(device=device)
+                            opt.step()
+                        opt.zero_grad(set_to_none=True)
 
-                        drop = torch.rand(x0.shape[0], device=device) < {{cfgDrop}}
-                        if drop.any():
-                            txt, msk = txt.clone(), msk.clone()
-                            txt[drop] = 0
-                            msk[drop] = False
+                        update_ema(ema_model, model, {{emaDecay}})
+                        if ema_text is not None and text_enc is not None:
+                            update_ema(ema_text, text_enc, {{emaDecay}})
+                        steps_this_run += 1
+                        last_completed_step = step
 
-                        t = torch.sigmoid(torch.randn(x0.shape[0], device=device, dtype=torch.float32) * {{lnStd}} + {{lnMean}}).clamp(1e-4, 1.0 - 1e-4)
-                        tv = t.view(-1, 1, 1, 1)
-                        eps = torch.randn_like(x0, dtype=torch.float32)
-                        x_t = ((1.0 - tv) * x0.float() + tv * eps).to(param_dtype)
-                        v_target = eps - x0.float()
+                        if not is_tpu and steps_this_run % 25 == 0:
+                            gc.collect()
+                            if device.type == "cuda":
+                                torch.cuda.empty_cache()
 
-                        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(not is_tpu and device.type == "cuda")):
-                            v_pred = model(x_t, t, txt, msk)
-                        loss = F.mse_loss(v_pred.float(), v_target) / float(grad_accum)
-                        loss.backward()
-                        accum_loss += float(loss.detach().cpu().item())
+                        sp = ""
+                        if rank == 0 and args.val_every > 0 and (step % args.val_every == 0 or step == max_steps) and vae is not None and ema_text is not None and tokenizer is not None:
+                            with torch.no_grad():
+                                vi, vm = tokenizer.encode_batch(val_prompts[:4], cfg.max_text_tokens)
+                                ve = ema_text(vi.to(device), vm.to(device)).to(dtype=param_dtype)
+                                lat_out = sample_rectified_flow(ema_model, (len(val_prompts[:4]), cfg.latent_channels, lat_side, lat_side), ve, cond_mask=vm.to(device))
+                                dec_imgs = torch.cat([vae.decode(lat_out[i : i + 1].float()).cpu() for i in range(lat_out.shape[0])], dim=0)
+                                sp = save_grid(dec_imgs, out_dir / "samples" / f"dit_s{args.stage}_step_{step:06d}.png")
+                                del vi, vm, ve, lat_out, dec_imgs
 
-                    torch.nn.utils.clip_grad_norm_(trainable, {{clipNorm}})
-                    if is_tpu:
-                        xm.optimizer_step(opt)
-                        xm.mark_step()
-                    else:
-                        opt.step()
+                        if rank == 0 and (steps_this_run == 1 or step % dit_log_every == 0 or step == max_steps or sp):
+                            emit_event({"event": "step", "phase": "dit", "stage": args.stage, "step": step, "total_steps": max_steps, "loss": round(accum_loss, 5), "lr": lr, "steps_per_sec": round(steps_this_run / max(1e-3, time.time() - t0), 2), "sample_image": sp})
 
-                    update_ema(ema_model, model, {{emaDecay}})
-                    if ema_text is not None and text_enc is not None:
-                        update_ema(ema_text, text_enc, {{emaDecay}})
-                    steps_this_run += 1
-
-                    sp = ""
-                    if rank == 0 and args.val_every > 0 and (step % args.val_every == 0 or step == max_steps) and vae is not None and ema_text is not None and tokenizer is not None:
-                        with torch.no_grad():
-                            vi, vm = tokenizer.encode_batch(val_prompts[:4], cfg.max_text_tokens)
-                            ve = ema_text(vi.to(device), vm.to(device)).to(dtype=param_dtype)
-                            lat_out = sample_rectified_flow(ema_model, (len(val_prompts[:4]), cfg.latent_channels, lat_side, lat_side), ve, cond_mask=vm.to(device))
-                            sp = save_grid(vae.decode(lat_out.float()), out_dir / "samples" / f"dit_s{args.stage}_step_{step:06d}.png")
-
-                    if rank == 0 and (steps_this_run == 1 or step % dit_log_every == 0 or step == max_steps or sp):
-                        emit_event({"event": "step", "phase": "dit", "stage": args.stage, "step": step, "total_steps": max_steps, "loss": round(accum_loss, 5), "lr": lr, "steps_per_sec": round(steps_this_run / max(1e-3, time.time() - t0), 2), "sample_image": sp})
-
-                    if rank == 0 and dit_save_every > 0 and step % dit_save_every == 0 and step < max_steps:
-                        _save_dit(ema_model, cfg, out_dir / "checkpoints" / f"{model_name}_s{args.stage}_step{step:07d}_ema.safetensors", model_name, step, args.stage)
-                        _save_dit(ema_model, cfg, latest_dit, model_name, step, args.stage)
-                        if ema_text is not None and text_cfg is not None:
-                            _save_text(ema_text, text_cfg, out_dir / "checkpoints" / f"{model_name}_s{args.stage}_step{step:07d}_text_ema.safetensors", model_name)
-                            _save_text(ema_text, text_cfg, out_dir / "checkpoints" / f"{model_name}_s{args.stage}_latest_text_ema.safetensors", model_name)
-                        opt_p = out_dir / "checkpoints" / f"{model_name}_s{args.stage}_latest_opt.pt"
-                        opt_t = opt_p.with_suffix(".pt.tmp")
-                        torch.save({"step": step, "optimizer": opt.state_dict()}, opt_t)
-                        opt_t.replace(opt_p)
-
-                    if not is_tpu and _should_stop(out_dir):
-                        if rank == 0:
+                        if rank == 0 and dit_save_every > 0 and step % dit_save_every == 0 and step < max_steps:
+                            _save_dit(ema_model, cfg, out_dir / "checkpoints" / f"{model_name}_s{args.stage}_step{step:07d}_ema.safetensors", model_name, step, args.stage)
                             _save_dit(ema_model, cfg, latest_dit, model_name, step, args.stage)
                             if ema_text is not None and text_cfg is not None:
+                                _save_text(ema_text, text_cfg, out_dir / "checkpoints" / f"{model_name}_s{args.stage}_step{step:07d}_text_ema.safetensors", model_name)
                                 _save_text(ema_text, text_cfg, out_dir / "checkpoints" / f"{model_name}_s{args.stage}_latest_text_ema.safetensors", model_name)
                             opt_p = out_dir / "checkpoints" / f"{model_name}_s{args.stage}_latest_opt.pt"
                             opt_t = opt_p.with_suffix(".pt.tmp")
                             torch.save({"step": step, "optimizer": opt.state_dict()}, opt_t)
                             opt_t.replace(opt_p)
-                            _clear_stop_sentinel(out_dir)
-                            print(f"[DiT S{args.stage}] Graceful stop: saved resumable checkpoint at step {step:,}/{max_steps:,} -> {latest_dit}", flush=True)
-                            emit_event({"event": "stopped", "phase": "dit", "stage": args.stage, "step": step, "total_steps": max_steps, "checkpoint": str(latest_dit.resolve())})
-                        return
+
+                        if not is_tpu and _should_stop(out_dir):
+                            if rank == 0:
+                                _save_dit(ema_model, cfg, latest_dit, model_name, step, args.stage)
+                                if ema_text is not None and text_cfg is not None:
+                                    _save_text(ema_text, text_cfg, out_dir / "checkpoints" / f"{model_name}_s{args.stage}_latest_text_ema.safetensors", model_name)
+                                opt_p = out_dir / "checkpoints" / f"{model_name}_s{args.stage}_latest_opt.pt"
+                                opt_t = opt_p.with_suffix(".pt.tmp")
+                                torch.save({"step": step, "optimizer": opt.state_dict()}, opt_t)
+                                opt_t.replace(opt_p)
+                                _clear_stop_sentinel(out_dir)
+                                print(f"[DiT S{args.stage}] Graceful stop: saved resumable checkpoint at step {step:,}/{max_steps:,} -> {latest_dit}", flush=True)
+                                emit_event({"event": "stopped", "phase": "dit", "stage": args.stage, "step": step, "total_steps": max_steps, "checkpoint": str(latest_dit.resolve())})
+                            return
+                except RuntimeError as oom_ex:
+                    if not is_tpu and rank == 0 and "memory" in str(oom_ex).lower() and last_completed_step > start_step:
+                        opt.zero_grad(set_to_none=True)
+                        gc.collect()
+                        if device.type == "cuda":
+                            torch.cuda.empty_cache()
+                        _save_dit(ema_model, cfg, latest_dit, model_name, last_completed_step, args.stage)
+                        if ema_text is not None and text_cfg is not None:
+                            _save_text(ema_text, text_cfg, out_dir / "checkpoints" / f"{model_name}_s{args.stage}_latest_text_ema.safetensors", model_name)
+                        print(f"[DiT S{args.stage} OOM Rescue] Saved resumable checkpoint at step {last_completed_step:,}/{max_steps:,} -> {latest_dit}", flush=True)
+                    raise
 
                 if is_tpu:
                     xm.rendezvous("haven_dit_done")
