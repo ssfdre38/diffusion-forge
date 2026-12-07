@@ -1213,6 +1213,10 @@
                                     <TextBlock Text="Steps (0=preset):" VerticalAlignment="Center" Foreground="#94A3B8" Margin="0,0,6,0"/>
                                     <TextBox x:Name="TrainStepsOverrideBox" Width="70" Text="0" Margin="0,0,10,0"/>
                                     <TextBox x:Name="TrainValPromptBox" Width="185" Tag="Optional validation prompt" Margin="0,0,10,0"/>
+                                    <CheckBox x:Name="TrainCalibrationCheck" Content="Built-in Color/Geo Priors" IsChecked="True" Margin="0,0,10,0" Checked="SetupConfig_Changed" Unchecked="SetupConfig_Changed"
+                                              ToolTip="Auto-inject 100% clean-room procedural ColorChecker charts, HSV color wheels, 3D lighting spheres, sharp geometry (5% VAE) &amp; color/spatial grounding pairs (3% DiT)"/>
+                                    <CheckBox x:Name="TrainSmartAugCheck" Content="Smart Augment" IsChecked="True" Margin="0,0,10,0" Checked="SetupConfig_Changed" Unchecked="SetupConfig_Changed"
+                                              ToolTip="50% random H-flip (auto-swaps left/right captions), aspect-preserving random pan/crop, and WD14 tag shuffle + light dropout"/>
                                     <CheckBox x:Name="TrainSyntheticCheck" Content="Synthetic Smoke Test" IsChecked="False" Margin="0,0,12,0"/>
                                     <Button x:Name="StartTrainBtn" Content="Start Training" Style="{StaticResource PrimaryBtn}" Margin="0,0,8,0" Click="StartTrain_Click"/>
                                     <Button x:Name="StopTrainBtn" Content="Stop" Style="{StaticResource DangerBtn}" IsEnabled="False" Margin="0,0,8,0" Click="StopTrain_Click"/>

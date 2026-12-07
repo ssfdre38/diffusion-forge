@@ -95,6 +95,8 @@ public sealed record ScratchDitProfile
     public int ValidationEverySteps { get; init; } = 250;
     public int CheckpointEverySteps { get; init; } = 1000;
     public bool GradientCheckpointing { get; init; } = false;
+    public bool InjectCalibrationPriors { get; init; } = true;
+    public bool SmartAugmentations { get; init; } = true;
 
     // Progressive Resolution Curriculum
     public IReadOnlyList<ProgressiveStageSpec> Stages { get; init; } = Array.Empty<ProgressiveStageSpec>();
@@ -437,6 +439,7 @@ public static class DitBlueprint
             $"  Forward Compute     : 256px={est.GflopsPerImageAt256:0.0} GF | 512px={est.GflopsPerImageAt512:0.0} GF | 1024px={est.GflopsPerImageAt1024:0.0} GF",
             $"  Footprint           : Train States ~{CheckpointInspector.FormatBytes(est.TrainingStatesBytes)} | Infer BF16={CheckpointInspector.FormatBytes(est.InferenceBf16Bytes)} | Q8_0={CheckpointInspector.FormatBytes(est.InferenceQ8Bytes)}",
             $"  Dataset Scale Guide : {est.RecommendedDatasetGuidance}",
+            $"  Built-In Priors     : Calibration={(p.InjectCalibrationPriors ? "ON (ColorChecker/HSV Wheel/3D Spheres/Spatial)" : "OFF")} | SmartAug={(p.SmartAugmentations ? "ON (H-Flip/Pan/Tag-Shuffle)" : "OFF")}",
             $"  Progressive Stages  : {p.Stages.Count} stages ({est.TotalCurriculumSteps:N0} DiT steps):"
         };
         foreach (var st in p.Stages)

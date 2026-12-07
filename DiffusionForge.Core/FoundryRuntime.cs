@@ -75,6 +75,8 @@ public sealed record TrainingRunOptions
     public string? RawImagesDirOverride { get; init; }
     public string? ValidationPrompt { get; init; }
     public string? PythonExecutable { get; init; }
+    public bool? InjectCalibrationPriorsOverride { get; init; }
+    public bool? SmartAugmentationsOverride { get; init; }
 }
 
 /// <summary>Options for running prompt-to-image generation from a trained Diffusion Forge project.</summary>
@@ -339,8 +341,9 @@ public static class FoundryRuntime
                 string tokPath = Path.Combine(resolvedDir, "out", "tokenizer.json");
                 if (!File.Exists(tokPath))
                 {
+                    bool includePriorsVocab = options.InjectCalibrationPriorsOverride ?? loadedProfile.InjectCalibrationPriors;
                     log?.Report("[Native C#] Training CleanRoomTokenizer vocabulary from dataset captions...");
-                    var tok = CleanRoomTokenizer.TrainFromDataset(resolvedShards, resolvedRaw, loadedProfile.CleanRoomVocabSize, log, ct);
+                    var tok = CleanRoomTokenizer.TrainFromDataset(resolvedShards, resolvedRaw, loadedProfile.CleanRoomVocabSize, log, ct, includeVisualFundamentals: includePriorsVocab);
                     tok.Save(tokPath);
                     log?.Report($"[Native C#] Saved {tok.Vocab.Count:N0}-token vocabulary -> {tokPath}");
                 }
@@ -355,6 +358,8 @@ public static class FoundryRuntime
         string phase = options.Phase.Trim().ToLowerInvariant();
         string shardsDir = prep.ShardsDir;
         string rawDir = prep.RawDir;
+        bool useCalibration = options.InjectCalibrationPriorsOverride ?? profile.InjectCalibrationPriors;
+        bool useSmartAug = options.SmartAugmentationsOverride ?? profile.SmartAugmentations;
 
         if (phase is "vae" or "all" && profile.Mode == FoundryMode.CleanRoomScratch)
         {
@@ -370,6 +375,8 @@ public static class FoundryRuntime
                 if (options.ResolutionOverride > 0) { vaeArgs.Add("--resolution"); vaeArgs.Add(options.ResolutionOverride.ToString(CultureInfo.InvariantCulture)); }
                 if (options.MaxStepsOverride > 0) { vaeArgs.Add("--max-steps"); vaeArgs.Add(options.MaxStepsOverride.ToString(CultureInfo.InvariantCulture)); }
                 if (options.BatchSizeOverride > 0) { vaeArgs.Add("--batch-size"); vaeArgs.Add(options.BatchSizeOverride.ToString(CultureInfo.InvariantCulture)); }
+                if (!useCalibration) vaeArgs.Add("--no-calibration-priors");
+                if (!useSmartAug) vaeArgs.Add("--no-smart-augment");
                 if (options.SyntheticSmokeTest) vaeArgs.Add("--synthetic");
 
                 log?.Report($"[Train] Starting Phase 1 — Clean-Room KL-VAE ({profile.ModelName})...");
@@ -424,6 +431,8 @@ public static class FoundryRuntime
             if (options.MaxStepsOverride > 0) { ditArgs.Add("--max-steps"); ditArgs.Add(options.MaxStepsOverride.ToString(CultureInfo.InvariantCulture)); }
             if (options.BatchSizeOverride > 0) { ditArgs.Add("--batch-size"); ditArgs.Add(options.BatchSizeOverride.ToString(CultureInfo.InvariantCulture)); }
             if (!string.IsNullOrWhiteSpace(options.ValidationPrompt)) { ditArgs.Add("--val-prompt"); ditArgs.Add(options.ValidationPrompt.Trim()); }
+            if (!useCalibration) ditArgs.Add("--no-calibration-priors");
+            if (!useSmartAug) ditArgs.Add("--no-smart-augment");
             if (options.SyntheticSmokeTest) ditArgs.Add("--synthetic");
 
             log?.Report($"[Train] Starting Phase 2 — Rectified Flow HavenDiT Stage {stage} ({profile.ModelName})...");

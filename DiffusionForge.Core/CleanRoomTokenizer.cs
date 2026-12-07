@@ -24,6 +24,17 @@ public sealed partial class CleanRoomTokenizer
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
     private const string AsciiFallbackChars = "abcdefghijklmnopqrstuvwxyz0123456789 ,.-_:;!?/()";
 
+    /// <summary>Foundational color, lighting, texture, and spatial prompt tokens anchored when built-in calibration priors are enabled.</summary>
+    public static readonly string[] VisualFundamentalTokens =
+    [
+        "red", "crimson", "orange", "yellow", "golden", "green", "emerald", "cyan", "teal", "blue", "cobalt", "navy",
+        "violet", "purple", "pink", "rose", "magenta", "white", "ivory", "cream", "gray", "silver", "black", "charcoal",
+        "peach", "skin", "tone", "tones", "warm", "cool", "bright", "dark", "soft", "vivid", "pastel", "neutral",
+        "gradient", "rainbow", "spectrum", "color", "wheel", "light", "lighting", "shadow", "highlight", "specular",
+        "left", "right", "top", "bottom", "center", "centered", "side", "large", "small", "two", "circle", "square",
+        "sphere", "stripes", "checkerboard", "pattern", "smooth", "sharp", "edges", "contrast", "background", "studio"
+    ];
+
     [GeneratedRegex(@"[A-Za-z0-9_']+|[.,!?;:\-/()]")]
     private static partial Regex TokenRegex();
 
@@ -36,7 +47,7 @@ public sealed partial class CleanRoomTokenizer
     }
 
     /// <summary>Trains a clean-room vocabulary directly from an enumerable of caption strings.</summary>
-    public static CleanRoomTokenizer TrainFromCaptions(IEnumerable<string> captions, int vocabSize = 4096)
+    public static CleanRoomTokenizer TrainFromCaptions(IEnumerable<string> captions, int vocabSize = 4096, bool includeVisualFundamentals = false)
     {
         var counts = new Dictionary<string, int>(StringComparer.Ordinal);
         foreach (string cap in captions)
@@ -67,6 +78,17 @@ public sealed partial class CleanRoomTokenizer
             }
         }
 
+        if (includeVisualFundamentals)
+        {
+            foreach (string tok in VisualFundamentalTokens)
+            {
+                if (!vocab.ContainsKey(tok) && vocab.Count < vocabSize)
+                {
+                    vocab[tok] = vocab.Count;
+                }
+            }
+        }
+
         foreach (var kv in counts.OrderByDescending(k => k.Value).ThenBy(k => k.Key, StringComparer.Ordinal))
         {
             if (vocab.Count >= vocabSize) break;
@@ -88,7 +110,8 @@ public sealed partial class CleanRoomTokenizer
         string? rawDir,
         int vocabSize = 4096,
         IProgress<string>? progress = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        bool includeVisualFundamentals = false)
     {
         var captions = new List<string>();
         if (!string.IsNullOrWhiteSpace(shardsDir))
@@ -153,7 +176,7 @@ public sealed partial class CleanRoomTokenizer
             }
         }
 
-        return TrainFromCaptions(captions, vocabSize);
+        return TrainFromCaptions(captions, vocabSize, includeVisualFundamentals);
     }
 
     public void Save(string path)

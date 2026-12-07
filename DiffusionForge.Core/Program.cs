@@ -251,7 +251,7 @@ public static class Program
     {
         if (args.Length < 1)
         {
-            Console.Error.WriteLine("Usage: diffusion-forge train <project_dir> [--phase all|vae|precache|dit] [--stage 1|2|3] [--synthetic] [--max-steps N] [--res N] [--batch-size N] [--shards-dir <dir>] [--raw-dir <dir>] [--val-prompt \"...\"] [--python <path>]");
+            Console.Error.WriteLine("Usage: diffusion-forge train <project_dir> [--phase all|vae|precache|dit] [--stage 1|2|3] [--synthetic] [--max-steps N] [--res N] [--batch-size N] [--shards-dir <dir>] [--raw-dir <dir>] [--val-prompt \"...\"] [--no-calibration-priors] [--no-smart-augment] [--python <path>]");
             return 2;
         }
 
@@ -268,7 +268,9 @@ public static class Program
             ShardsDirOverride = GetStringArgOrNull(args, "--shards-dir"),
             RawImagesDirOverride = GetStringArgOrNull(args, "--raw-dir"),
             ValidationPrompt = GetStringArgOrNull(args, "--val-prompt"),
-            PythonExecutable = GetStringArgOrNull(args, "--python")
+            PythonExecutable = GetStringArgOrNull(args, "--python"),
+            InjectCalibrationPriorsOverride = HasFlag(args, "--no-calibration-priors") ? false : null,
+            SmartAugmentationsOverride = HasFlag(args, "--no-smart-augment") ? false : null
         }, log).ConfigureAwait(false);
     }
 

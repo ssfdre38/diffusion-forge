@@ -144,6 +144,8 @@ public static class ScratchDitEmitter
             validation_every_steps = p.ValidationEverySteps,
             checkpoint_every_steps = p.CheckpointEverySteps,
             gradient_checkpointing = p.GradientCheckpointing,
+            inject_calibration_priors = p.InjectCalibrationPriors,
+            smart_augmentations = p.SmartAugmentations,
             stages = p.Stages.Select((s, idx) => new
             {
                 stage = idx + 1,
@@ -401,12 +403,20 @@ public static class ScratchDitEmitter
             class CleanRoomTokenizer:
                 PAD_ID, UNK_ID, BOS_ID, EOS_ID = 0, 1, 2, 3
                 TOKEN_RE = re.compile(r"[A-Za-z0-9_']+|[.,!?;:\-/()]")
+                VISUAL_FUNDAMENTALS = (
+                    "red", "crimson", "orange", "yellow", "golden", "green", "emerald", "cyan", "teal", "blue", "cobalt", "navy",
+                    "violet", "purple", "pink", "rose", "magenta", "white", "ivory", "cream", "gray", "silver", "black", "charcoal",
+                    "peach", "skin", "tone", "tones", "warm", "cool", "bright", "dark", "soft", "vivid", "pastel", "neutral",
+                    "gradient", "rainbow", "spectrum", "color", "wheel", "light", "lighting", "shadow", "highlight", "specular",
+                    "left", "right", "top", "bottom", "center", "centered", "side", "large", "small", "two", "circle", "square",
+                    "sphere", "stripes", "checkerboard", "pattern", "smooth", "sharp", "edges", "contrast", "background", "studio",
+                )
 
                 def __init__(self, vocab: dict):
                     self.vocab = vocab
 
                 @classmethod
-                def train_from_captions(cls, captions: Iterable[str], vocab_size: int = 4096) -> "CleanRoomTokenizer":
+                def train_from_captions(cls, captions: Iterable[str], vocab_size: int = 4096, include_visual_fundamentals: bool = True) -> "CleanRoomTokenizer":
                     counts: Counter = Counter()
                     for cap in captions:
                         for tok in cls.TOKEN_RE.findall((cap or "").lower()):
@@ -416,6 +426,10 @@ public static class ScratchDitEmitter
                         key = f"@@{ch}"
                         if key not in vocab and len(vocab) < vocab_size:
                             vocab[key] = len(vocab)
+                    if include_visual_fundamentals:
+                        for tok in cls.VISUAL_FUNDAMENTALS:
+                            if tok not in vocab and len(vocab) < vocab_size:
+                                vocab[tok] = len(vocab)
                     for tok, _ in counts.most_common(max(0, vocab_size - len(vocab))):
                         if tok not in vocab and len(vocab) < vocab_size:
                             vocab[tok] = len(vocab)
@@ -950,6 +964,271 @@ public static class ScratchDitEmitter
                 return chroma_l1 + 0.35 * opp_l1 + 0.5 * moment_l1
 
 
+            def multiscale_struct_loss(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+                '''2-scale pyramid structural (L1 + MSE + Sobel edge) + BT.601 chroma & color-moment loss.'''
+                base = F.l1_loss(pred, target) + 0.5 * F.mse_loss(pred, target) + 0.2 * sobel_edge_loss(pred, target)
+                if pred.shape[-1] >= 64 and pred.shape[-2] >= 64:
+                    p_half = F.avg_pool2d(pred, kernel_size=2, stride=2)
+                    t_half = F.avg_pool2d(target, kernel_size=2, stride=2)
+                    base = base + 0.35 * (F.l1_loss(p_half, t_half) + 0.25 * sobel_edge_loss(p_half, t_half))
+                return base + 0.25 * color_tone_loss(pred, target)
+
+
+            # ==================== BUILT-IN PROCEDURAL CALIBRATION PRIORS & SMART AUGMENTATIONS ====================
+
+            _MACBETH_24 = (
+                (0.451, 0.322, 0.267), (0.761, 0.588, 0.510), (0.384, 0.478, 0.616), (0.341, 0.424, 0.263),
+                (0.522, 0.502, 0.694), (0.404, 0.741, 0.667), (0.839, 0.494, 0.173), (0.314, 0.357, 0.651),
+                (0.757, 0.353, 0.388), (0.369, 0.235, 0.424), (0.616, 0.737, 0.251), (0.878, 0.639, 0.180),
+                (0.220, 0.239, 0.588), (0.275, 0.580, 0.286), (0.686, 0.212, 0.235), (0.906, 0.780, 0.122),
+                (0.733, 0.337, 0.584), (0.031, 0.522, 0.631), (0.953, 0.953, 0.949), (0.784, 0.784, 0.784),
+                (0.627, 0.627, 0.627), (0.478, 0.478, 0.475), (0.333, 0.333, 0.333), (0.204, 0.204, 0.204),
+            )
+
+            _NAMED_COLORS = (
+                ("crimson red", (0.86, 0.14, 0.20)),
+                ("warm orange", (0.95, 0.48, 0.14)),
+                ("golden yellow", (0.96, 0.80, 0.18)),
+                ("emerald green", (0.14, 0.74, 0.42)),
+                ("bright cyan", (0.12, 0.82, 0.90)),
+                ("cobalt blue", (0.16, 0.42, 0.92)),
+                ("navy blue", (0.10, 0.18, 0.44)),
+                ("royal violet", (0.56, 0.26, 0.88)),
+                ("soft pastel pink", (0.96, 0.68, 0.78)),
+                ("rose magenta", (0.88, 0.22, 0.58)),
+                ("warm peach skin tone", (0.92, 0.72, 0.60)),
+                ("teal", (0.10, 0.56, 0.58)),
+                ("pure white", (0.96, 0.96, 0.96)),
+                ("ivory cream", (0.95, 0.91, 0.82)),
+                ("neutral gray", (0.52, 0.52, 0.52)),
+                ("deep charcoal black", (0.10, 0.10, 0.12)),
+            )
+
+            _FLIP_WORD_RE = re.compile(r"\b(left|right)\b", re.IGNORECASE)
+
+
+            def _hsv_to_rgb_tensor(h: torch.Tensor, s: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+                h6 = (h % 1.0) * 6.0
+                c = v * s
+                x = c * (1.0 - torch.abs((h6 % 2.0) - 1.0))
+                m = v - c
+                r = torch.where(h6 < 1, c, torch.where(h6 < 2, x, torch.where(h6 < 4, torch.zeros_like(c), torch.where(h6 < 5, x, c))))
+                g = torch.where(h6 < 1, x, torch.where(h6 < 3, c, torch.where(h6 < 4, x, torch.zeros_like(c))))
+                b = torch.where(h6 < 2, torch.zeros_like(c), torch.where(h6 < 3, x, torch.where(h6 < 5, c, x)))
+                return torch.stack([r + m, g + m, b + m], dim=0).clamp(0.0, 1.0)
+
+
+            @torch.no_grad()
+            def _generate_calibration_sample(res: int, py_rng: random.Random, for_dit: bool = False) -> Tuple[torch.Tensor, str]:
+                '''Generates a 100% clean-room procedural visual calibration tensor in [-1, 1] with exact caption.
+                Families: 0=Macbeth ColorChecker, 1=HSV Color Wheel/Rainbow, 2=3D Shaded Sphere,
+                3=Sharp Geometry/Checkerboard, 4=Named Color/Lighting Card, 5=Spatial Composition.'''
+                if for_dit:
+                    kind = py_rng.choices([0, 1, 2, 3, 4, 5], weights=[1, 2, 2, 1, 4, 3], k=1)[0]
+                else:
+                    kind = py_rng.choices([0, 1, 2, 3, 4, 5], weights=[3, 3, 3, 3, 2, 1], k=1)[0]
+
+                lin = torch.linspace(-1.0, 1.0, res, dtype=torch.float32)
+                yy, xx = torch.meshgrid(lin, lin, indexing="ij")
+
+                if kind == 0:
+                    # 24-Patch Macbeth ColorChecker + Neutral Grayscale Calibration Chart
+                    img = torch.full((3, res, res), 0.08, dtype=torch.float32)
+                    pad = max(2, res // 24)
+                    cell_w = max(2, (res - 7 * pad) // 6)
+                    cell_h = max(2, (res - 5 * pad) // 4)
+                    ox = max(0, (res - (6 * cell_w + 5 * pad)) // 2)
+                    oy = max(0, (res - (4 * cell_h + 3 * pad)) // 2)
+                    for idx, rgb in enumerate(_MACBETH_24):
+                        row, col = idx // 6, idx % 6
+                        y0 = oy + row * (cell_h + pad)
+                        x0 = ox + col * (cell_w + pad)
+                        y1, x1 = min(res, y0 + cell_h), min(res, x0 + cell_w)
+                        if y1 > y0 and x1 > x0:
+                            img[0, y0:y1, x0:x1] = rgb[0]
+                            img[1, y0:y1, x0:x1] = rgb[1]
+                            img[2, y0:y1, x0:x1] = rgb[2]
+                    cap = "color calibration chart, 24 color swatches, accurate skin tones, neutral grayscale ramp, balanced white balance"
+                elif kind == 1:
+                    # Continuous 360-degree HSV Color Wheel OR Smooth Full-Spectrum Rainbow Sweep
+                    if py_rng.random() < 0.55:
+                        r = torch.sqrt(xx * xx + yy * yy)
+                        ang = (torch.atan2(yy, xx) / (2.0 * math.pi) + py_rng.random()) % 1.0
+                        sat = torch.clamp(r / 0.90, 0.0, 1.0)
+                        val = torch.full_like(sat, py_rng.uniform(0.75, 1.0))
+                        wheel = _hsv_to_rgb_tensor(ang, sat, val)
+                        bg = py_rng.choice([0.08, 0.50, 0.92])
+                        mask = torch.clamp((0.92 - r) * (res * 0.25), 0.0, 1.0).unsqueeze(0)
+                        img = wheel * mask + bg * (1.0 - mask)
+                        cap = "vibrant full color wheel, continuous rainbow hue spectrum, smooth saturation gradient, crisp circle"
+                    else:
+                        ang = py_rng.uniform(0.0, math.pi)
+                        u = (xx * math.cos(ang) + yy * math.sin(ang)) * 0.5 + 0.5
+                        v_axis = (-xx * math.sin(ang) + yy * math.cos(ang)) * 0.5 + 0.5
+                        sat = torch.clamp(0.45 + 0.55 * v_axis, 0.0, 1.0)
+                        val = torch.clamp(0.35 + 0.65 * (1.0 - 0.35 * v_axis), 0.0, 1.0)
+                        img = _hsv_to_rgb_tensor((u + py_rng.random()) % 1.0, sat, val)
+                        cap = "vibrant rainbow spectrum gradient, smooth continuous color transitions, vivid tones"
+                elif kind == 2:
+                    # 3D Lambertian + Blinn-Phong Specular Shaded Lighting Sphere (anti-banding smooth falloff)
+                    (cname, crgb), (bname, brgb) = py_rng.sample(_NAMED_COLORS, 2)
+                    rad = py_rng.uniform(0.45, 0.72)
+                    cx, cy = py_rng.uniform(-0.18, 0.18), py_rng.uniform(-0.18, 0.18)
+                    dx, dy = (xx - cx) / rad, (yy - cy) / rad
+                    r2 = dx * dx + dy * dy
+                    nz = torch.sqrt(torch.clamp(1.0 - r2, min=0.0))
+                    lx, ly, lz = py_rng.uniform(-0.85, 0.85), py_rng.uniform(-0.85, 0.45), py_rng.uniform(0.55, 1.0)
+                    ln = math.sqrt(lx * lx + ly * ly + lz * lz)
+                    lx, ly, lz = lx / ln, ly / ln, lz / ln
+                    ndotl = torch.clamp(dx * lx + dy * ly + nz * lz, 0.0, 1.0)
+                    hx, hy, hz = lx, ly, lz + 1.0
+                    hn = math.sqrt(hx * hx + hy * hy + hz * hz)
+                    spec = torch.clamp((dx * hx + dy * hy + nz * hz) / hn, 0.0, 1.0).pow(28.0) * 0.65
+                    shade = 0.16 + 0.84 * ndotl
+                    col = torch.tensor(crgb, dtype=torch.float32).view(3, 1, 1)
+                    bgc = torch.tensor(brgb, dtype=torch.float32).view(3, 1, 1)
+                    bg_grad = (0.72 + 0.28 * (-yy * 0.5 + 0.5)).unsqueeze(0)
+                    bg_img = (bgc * bg_grad).clamp(0.0, 1.0)
+                    sph_img = (col * shade.unsqueeze(0) + spec.unsqueeze(0)).clamp(0.0, 1.0)
+                    mask = torch.clamp((1.0 - torch.sqrt(r2 + 1e-6)) * (res * 0.22), 0.0, 1.0).unsqueeze(0)
+                    img = sph_img * mask + bg_img * (1.0 - mask)
+                    cap = f"smooth 3d shaded {cname} sphere, soft studio lighting, gradual shadow falloff, specular highlight, {bname} background"
+                elif kind == 3:
+                    # Sharp Geometric Primitives & High-Frequency Checkerboard / Stripes / Rings
+                    (c1n, c1), (c2n, c2) = py_rng.sample(_NAMED_COLORS, 2)
+                    t1 = torch.tensor(c1, dtype=torch.float32).view(3, 1, 1)
+                    t2 = torch.tensor(c2, dtype=torch.float32).view(3, 1, 1)
+                    sub = py_rng.randint(0, 2)
+                    if sub == 0:
+                        freq = py_rng.choice([4, 6, 8, 12])
+                        pat = ((torch.floor((xx + 1.0) * freq * 0.5).long() + torch.floor((yy + 1.0) * freq * 0.5).long()) % 2).float()
+                        cap = f"sharp high contrast {c1n} and {c2n} checkerboard pattern, crisp edges"
+                    elif sub == 1:
+                        ang = py_rng.uniform(0.0, math.pi)
+                        freq = py_rng.uniform(5.0, 14.0)
+                        wave = torch.sin((xx * math.cos(ang) + yy * math.sin(ang)) * math.pi * freq)
+                        pat = torch.clamp(wave * 6.0 + 0.5, 0.0, 1.0)
+                        cap = f"sharp {c1n} and {c2n} geometric stripes pattern, crisp contrast"
+                    else:
+                        freq = py_rng.uniform(4.0, 10.0)
+                        r = torch.sqrt(xx * xx + yy * yy)
+                        pat = torch.clamp(torch.sin(r * math.pi * freq) * 6.0 + 0.5, 0.0, 1.0)
+                        cap = f"concentric {c1n} and {c2n} circle pattern, sharp crisp rings"
+                    img = t1 * pat.unsqueeze(0) + t2 * (1.0 - pat.unsqueeze(0))
+                elif kind == 4:
+                    # Named Color & Lighting Prompt-Grounding Card (solid, soft vignette, or two-tone gradient)
+                    (c1n, c1), (c2n, c2) = py_rng.sample(_NAMED_COLORS, 2)
+                    t1 = torch.tensor(c1, dtype=torch.float32).view(3, 1, 1)
+                    t2 = torch.tensor(c2, dtype=torch.float32).view(3, 1, 1)
+                    if py_rng.random() < 0.45:
+                        vig = (1.0 - 0.18 * (xx * xx + yy * yy)).clamp(0.65, 1.05).unsqueeze(0)
+                        img = (t1 * vig).clamp(0.0, 1.0)
+                        cap = f"pure {c1n} background, smooth soft studio lighting"
+                    else:
+                        if py_rng.random() < 0.5:
+                            w_g = (yy * 0.5 + 0.5).unsqueeze(0)
+                            cap = f"smooth vertical gradient from {c1n} at the top to {c2n} at the bottom"
+                        else:
+                            w_g = (xx * 0.5 + 0.5).unsqueeze(0)
+                            cap = f"smooth horizontal gradient from {c1n} on the left to {c2n} on the right"
+                        img = (t1 * (1.0 - w_g) + t2 * w_g).clamp(0.0, 1.0)
+                else:
+                    # Exact Spatial Composition Grounding Card (left/right, top/bottom, center, two side-by-side)
+                    (c1n, c1), (c2n, c2), (bgn, bg) = py_rng.sample(_NAMED_COLORS, 3)
+                    t1 = torch.tensor(c1, dtype=torch.float32).view(3, 1, 1)
+                    t2 = torch.tensor(c2, dtype=torch.float32).view(3, 1, 1)
+                    img = torch.tensor(bg, dtype=torch.float32).view(3, 1, 1).expand(3, res, res).clone()
+                    layout = py_rng.randint(0, 3)
+                    aa = res * 0.25
+                    if layout == 0:
+                        m1 = torch.clamp((0.30 - torch.sqrt((xx + 0.45) ** 2 + yy ** 2)) * aa, 0.0, 1.0).unsqueeze(0)
+                        m2 = ((torch.abs(xx - 0.45) < 0.27) & (torch.abs(yy) < 0.27)).float().unsqueeze(0)
+                        img = img * (1.0 - m1) + t1 * m1
+                        img = img * (1.0 - m2) + t2 * m2
+                        cap = f"bright {c1n} circle on the left, {c2n} square on the right, {bgn} background"
+                    elif layout == 1:
+                        m1 = torch.clamp((0.30 - torch.sqrt(xx ** 2 + (yy + 0.45) ** 2)) * aa, 0.0, 1.0).unsqueeze(0)
+                        m2 = ((torch.abs(xx) < 0.30) & (torch.abs(yy - 0.45) < 0.24)).float().unsqueeze(0)
+                        img = img * (1.0 - m1) + t1 * m1
+                        img = img * (1.0 - m2) + t2 * m2
+                        cap = f"{c1n} circle at the top, {c2n} square at the bottom, {bgn} background"
+                    elif layout == 2:
+                        m1 = torch.clamp((0.46 - torch.sqrt(xx ** 2 + yy ** 2)) * aa, 0.0, 1.0).unsqueeze(0)
+                        img = img * (1.0 - m1) + t1 * m1
+                        cap = f"centered large {c1n} circle on {bgn} background"
+                    else:
+                        m1 = torch.clamp((0.24 - torch.sqrt((xx + 0.40) ** 2 + yy ** 2)) * aa, 0.0, 1.0).unsqueeze(0)
+                        m2 = torch.clamp((0.24 - torch.sqrt((xx - 0.40) ** 2 + yy ** 2)) * aa, 0.0, 1.0).unsqueeze(0)
+                        m = torch.clamp(m1 + m2, 0.0, 1.0)
+                        img = img * (1.0 - m) + t1 * m
+                        cap = f"two small {c1n} circles side by side on {bgn} background"
+
+                return (img * 2.0 - 1.0).clamp(-1.0, 1.0), cap
+
+
+            _TO_TENSOR_NORM = transforms.Compose([
+                transforms.ToTensor(),
+                transforms.Normalize([0.5, 0.5, 0.5], [0.5, 0.5, 0.5]),
+            ])
+
+
+            def _smart_transform_image(im: Image.Image, res: int, py_rng: random.Random, smart_aug: bool = True) -> Tuple[torch.Tensor, bool]:
+                '''Aspect-preserving random pan/crop along the full image extent + 50% horizontal flip when smart_aug=True.'''
+                w, h = im.size
+                if w <= 0 or h <= 0:
+                    return torch.zeros(3, res, res, dtype=torch.float32), False
+                scale_jitter = py_rng.uniform(1.0, 1.12) if smart_aug else 1.0
+                target_short = max(res, int(round(res * scale_jitter)))
+                if w <= h:
+                    nw = target_short
+                    nh = max(res, int(round(h * (target_short / float(w)))))
+                else:
+                    nh = target_short
+                    nw = max(res, int(round(w * (target_short / float(h)))))
+                im_r = im.resize((nw, nh), Image.Resampling.BICUBIC)
+                if smart_aug:
+                    x0 = py_rng.randint(0, max(0, nw - res))
+                    y0 = py_rng.randint(0, max(0, nh - res))
+                else:
+                    x0 = max(0, (nw - res) // 2)
+                    y0 = max(0, (nh - res) // 2)
+                im_c = im_r.crop((x0, y0, x0 + res, y0 + res))
+                flipped = False
+                if smart_aug and py_rng.random() < 0.5:
+                    im_c = im_c.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+                    flipped = True
+                return _TO_TENSOR_NORM(im_c), flipped
+
+
+            def _augment_caption(caption: str, flipped: bool, py_rng: random.Random, smart_aug: bool = True) -> str:
+                '''Swaps left/right wording on horizontal flip and applies light WD14 tag shuffle + dropout for prompt flexibility.'''
+                text = (caption or "").strip()
+                if not text:
+                    return text
+                if flipped:
+                    def _swap_dir(m):
+                        w = m.group(0)
+                        rep = "right" if w.lower() == "left" else "left"
+                        return rep.capitalize() if w[0].isupper() else rep
+                    text = _FLIP_WORD_RE.sub(_swap_dir, text)
+                if smart_aug and "," in text:
+                    tags = [t.strip() for t in text.split(",") if t.strip()]
+                    if len(tags) >= 4:
+                        if py_rng.random() < 0.65:
+                            if py_rng.random() < 0.35:
+                                head, tail = tags[:1], tags[1:]
+                                py_rng.shuffle(tail)
+                                tags = head + tail
+                            else:
+                                py_rng.shuffle(tags)
+                        if py_rng.random() < 0.50:
+                            drop_n = py_rng.randint(0, max(1, int(len(tags) * 0.20)))
+                            keep_n = max(3, len(tags) - drop_n)
+                            tags = tags[:keep_n]
+                        text = ", ".join(tags)
+                return text
+
+
             @torch.no_grad()
             def compute_color_telemetry(recon: torch.Tensor, target: Optional[torch.Tensor] = None) -> dict:
                 '''Computes lightweight 12-sector Hue Wheel + 24-bin RGB Spectrum + White-Balance telemetry.'''
@@ -1168,6 +1447,10 @@ public static class ScratchDitEmitter
                 vae_grad_accum = max(1, (batch_size + micro_bs - 1) // micro_bs)
                 batch_stream = iter(loader.iter_batches(micro_bs, seed=args.seed + start_step)) if loader is not None else None
 
+                inject_calibration = bool(raw_cfg.get("inject_calibration_priors", True)) and not getattr(args, "no_calibration_priors", False)
+                smart_aug = bool(raw_cfg.get("smart_augmentations", True)) and not getattr(args, "no_smart_augment", False)
+                aug_rng = random.Random(args.seed + start_step + 1337)
+
                 if start_step == 0:
                     try:
                         (out_dir / "metrics.jsonl").unlink(missing_ok=True)
@@ -1177,10 +1460,12 @@ public static class ScratchDitEmitter
                 emit_event({"event": "start", "phase": "vae", "params": model.count_parameters(), "total_steps": max_steps, "resolution": resolution, "step": start_step})
                 log_every = 1 if device.type == "cpu" else max(1, args.log_every)
                 vae_save_every = (min(args.save_every, 250) if device.type == "cpu" else min(args.save_every, 1000)) if args.save_every > 0 else 0
+                priors_str = "priors=ON(5%)" if inject_calibration else "priors=OFF"
+                aug_str = "smart_aug=ON" if smart_aug else "smart_aug=OFF"
                 if device.type == "cpu":
-                    print(f"[Kernel] Device: CPU (no CUDA GPU) | VAE {model.count_parameters() / 1e6:.1f}M params | res={resolution}px | batch={micro_bs}x{vae_grad_accum} (eff {micro_bs * vae_grad_accum}) | chroma+tone loss active | auto-checkpoint every {vae_save_every} steps.", flush=True)
+                    print(f"[Kernel] Device: CPU (no CUDA GPU) | VAE {model.count_parameters() / 1e6:.1f}M params | res={resolution}px | batch={micro_bs}x{vae_grad_accum} (eff {micro_bs * vae_grad_accum}) | 2-scale+chroma loss | {priors_str} | {aug_str} | auto-checkpoint every {vae_save_every} steps.", flush=True)
                 else:
-                    print(f"[Kernel] Device: CUDA ({torch.cuda.get_device_name(0)}) | VAE {model.count_parameters() / 1e6:.1f}M params | res={resolution}px | batch={micro_bs}x{vae_grad_accum} (eff {micro_bs * vae_grad_accum}) | chroma+tone loss active | auto-checkpoint every {vae_save_every} steps.", flush=True)
+                    print(f"[Kernel] Device: CUDA ({torch.cuda.get_device_name(0)}) | VAE {model.count_parameters() / 1e6:.1f}M params | res={resolution}px | batch={micro_bs}x{vae_grad_accum} (eff {micro_bs * vae_grad_accum}) | 2-scale+chroma loss | {priors_str} | {aug_str} | auto-checkpoint every {vae_save_every} steps.", flush=True)
 
                 warmup = min(200, max(10, max_steps // 15))
                 t0 = time.time()
@@ -1206,13 +1491,21 @@ public static class ScratchDitEmitter
 
                         for mb_idx in range(vae_grad_accum):
                             if args.synthetic:
-                                x = torch.randn(micro_bs, 3, resolution, resolution, device=device).clamp(-1.0, 1.0)
+                                if inject_calibration:
+                                    x = torch.stack([_generate_calibration_sample(resolution, aug_rng, for_dit=False)[0] for _ in range(micro_bs)]).to(device)
+                                else:
+                                    x = torch.randn(micro_bs, 3, resolution, resolution, device=device).clamp(-1.0, 1.0)
                             else:
                                 decoded = []
                                 while len(decoded) < micro_bs:
+                                    if inject_calibration and not want_sample and aug_rng.random() < 0.05:
+                                        cal_img, _ = _generate_calibration_sample(resolution, aug_rng, for_dit=False)
+                                        decoded.append(cal_img)
+                                        continue
                                     for b, _ in next(batch_stream):
                                         try:
-                                            decoded.append(tf(_open_rgb(b)))
+                                            t_img, _ = _smart_transform_image(_open_rgb(b), resolution, aug_rng, smart_aug=smart_aug)
+                                            decoded.append(t_img)
                                             if len(decoded) >= micro_bs:
                                                 break
                                         except Exception:
@@ -1221,7 +1514,7 @@ public static class ScratchDitEmitter
                                 del decoded
 
                             recon, mu, logvar = model(x)
-                            r_loss = F.l1_loss(recon, x) + 0.5 * F.mse_loss(recon, x) + 0.2 * sobel_edge_loss(recon, x) + 0.25 * color_tone_loss(recon, x)
+                            r_loss = multiscale_struct_loss(recon, x)
                             kl = -0.5 * torch.mean(1.0 + logvar - mu.pow(2) - logvar.exp())
                             loss = (r_loss + kl_scale * kl) / float(vae_grad_accum)
                             loss.backward()
@@ -1377,6 +1670,9 @@ public static class ScratchDitEmitter
 
                 vae, text_enc, ema_text, tokenizer, text_cfg = None, None, None, None, None
                 clean_stream, val_prompts = None, []
+                inject_calibration = bool(raw_cfg.get("inject_calibration_priors", True)) and not getattr(args, "no_calibration_priors", False)
+                smart_aug = bool(raw_cfg.get("smart_augmentations", True)) and not getattr(args, "no_smart_augment", False)
+                aug_rng = random.Random(args.seed + start_step + rank * 997 + 4242)
                 if is_cleanroom and not args.synthetic:
                     clean_loader = StreamingSampleLoader(args.shards_dir, args.raw_dir, rank=rank, world_size=world_size)
                     if not clean_loader.has_data():
@@ -1386,7 +1682,7 @@ public static class ScratchDitEmitter
                         tokenizer = CleanRoomTokenizer.load(tok_path)
                     else:
                         all_clean_captions = clean_loader.iter_all_captions()
-                        tokenizer = CleanRoomTokenizer.train_from_captions(all_clean_captions, int(raw_cfg.get("cleanroom_vocab_size", {{p.CleanRoomVocabSize}})))
+                        tokenizer = CleanRoomTokenizer.train_from_captions(all_clean_captions, int(raw_cfg.get("cleanroom_vocab_size", {{p.CleanRoomVocabSize}})), include_visual_fundamentals=inject_calibration)
                         if rank == 0:
                             tmp_t = tok_path.with_suffix(".json.tmp")
                             tokenizer.save(tmp_t)
@@ -1445,7 +1741,7 @@ public static class ScratchDitEmitter
                 if rank == 0:
                     emit_event({"event": "start", "phase": "dit", "stage": args.stage, "params": model.count_parameters(), "total_steps": max_steps, "resolution": resolution, "step": start_step})
                     if device.type == "cpu":
-                        print(f"[Kernel] Device: CPU (no CUDA GPU) | DiT {model.count_parameters() / 1e6:.1f}M params | res={resolution}px | batch={batch_size}x{grad_accum} | logging every step.", flush=True)
+                        print(f"[Kernel] Device: CPU (no CUDA GPU) | DiT {model.count_parameters() / 1e6:.1f}M params | res={resolution}px | batch={batch_size}x{grad_accum} | priors={'ON(3%)' if inject_calibration else 'OFF'} | smart_aug={'ON' if smart_aug else 'OFF'} | logging every step.", flush=True)
                 dit_log_every = 1 if (not is_tpu and device.type == "cpu") else max(1, args.log_every)
                 dit_save_every = (min(args.save_every, 250) if (not is_tpu and device.type == "cpu") else args.save_every) if args.save_every > 0 else 0
 
@@ -1474,10 +1770,16 @@ public static class ScratchDitEmitter
                             elif is_cleanroom and vae is not None and text_enc is not None and tokenizer is not None and clean_stream is not None:
                                 px_list, cap_list = [], []
                                 while len(px_list) < batch_size:
+                                    if inject_calibration and aug_rng.random() < 0.03:
+                                        cal_img, cal_cap = _generate_calibration_sample(resolution, aug_rng, for_dit=True)
+                                        px_list.append(cal_img)
+                                        cap_list.append(cal_cap)
+                                        continue
                                     for b, c in next(clean_stream):
                                         try:
-                                            px_list.append(tf(_open_rgb(b)))
-                                            cap_list.append(c)
+                                            t_img, flipped = _smart_transform_image(_open_rgb(b), resolution, aug_rng, smart_aug=smart_aug)
+                                            px_list.append(t_img)
+                                            cap_list.append(_augment_caption(c, flipped, aug_rng, smart_aug=smart_aug))
                                             if len(px_list) >= batch_size:
                                                 break
                                         except Exception:
@@ -1770,6 +2072,8 @@ public static class ScratchDitEmitter
                 p.add_argument("--steps", type=int, default=28)
                 p.add_argument("--cfg", type=float, default=5.0)
                 p.add_argument("--seed", type=int, default=42)
+                p.add_argument("--no-calibration-priors", action="store_true")
+                p.add_argument("--no-smart-augment", action="store_true")
                 p.add_argument("--synthetic", action="store_true")
                 args = p.parse_args()
 

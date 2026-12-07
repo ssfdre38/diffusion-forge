@@ -309,6 +309,9 @@ public static class TestRunner
         Assert(kernel.Contains("sample_rectified_flow") && kernel.Contains("not p.name.endswith(\"_text_ema.safetensors\")"), "Missing Rectified Flow sampler or _text_ema exclusion");
         Assert(kernel.Contains("def color_tone_loss(") && kernel.Contains("def compute_color_telemetry("), "Missing chroma/color-tone loss or color telemetry in train_kernel.py");
         Assert(kernel.Contains("def _prune_step_checkpoints(") && kernel.Contains("def _open_rgb(") && kernel.Contains("metrics.jsonl"), "Missing checkpoint retention, palette-safe _open_rgb, or metrics.jsonl persistence");
+        Assert(kernel.Contains("def multiscale_struct_loss(") && kernel.Contains("def _generate_calibration_sample(") && kernel.Contains("_MACBETH_24"), "Missing 2-scale structural loss or procedural Macbeth/HSV/3D calibration priors");
+        Assert(kernel.Contains("def _smart_transform_image(") && kernel.Contains("def _augment_caption(") && kernel.Contains("--no-calibration-priors") && kernel.Contains("--no-smart-augment"), "Missing smart augmentations or CLI flags");
+        Assert(cleanBundle.Files["dit_config.json"].Contains("\"inject_calibration_priors\": true") && cleanBundle.Files["dit_config.json"].Contains("\"smart_augmentations\": true"), "dit_config.json missing calibration/augmentation defaults");
 
         var tpuBundle = ScratchDitEmitter.Emit(
             DitBlueprint.CreatePreset(DitPreset.Base, FoundryMode.HybridOpenLatent, ComputeTarget.CloudTpuXla, "my_tpu"),
@@ -483,9 +486,11 @@ public static class TestRunner
         Directory.CreateDirectory(txtOnlyDir);
         File.WriteAllText(Path.Combine(txtOnlyDir, "c1.txt"), "obsidian turbine foundry");
         File.WriteAllText(Path.Combine(txtOnlyDir, "c2.txt"), "foundry obsidian glow");
-        var dsTok = CleanRoomTokenizer.TrainFromDataset(null, txtOnlyDir, vocabSize: 128);
+        var dsTok = CleanRoomTokenizer.TrainFromDataset(null, txtOnlyDir, vocabSize: 128, includeVisualFundamentals: true);
         Assert(dsTok.Vocab.ContainsKey("obsidian") && dsTok.Vocab.ContainsKey("foundry"),
             "TrainFromDataset must ingest captions from .txt-only directories");
+        Assert(dsTok.Vocab.ContainsKey("crimson") && dsTok.Vocab.ContainsKey("gradient") && dsTok.Vocab.ContainsKey("left") && dsTok.Vocab.ContainsKey("right"),
+            "includeVisualFundamentals must seed foundational color/spatial tokens into CleanRoomTokenizer");
     }
 
     private static void TestNativeImageGeneratorEndToEnd(string root)

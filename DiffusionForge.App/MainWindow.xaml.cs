@@ -358,7 +358,9 @@ public partial class MainWindow : Window
         return DitBlueprint.CreatePreset(preset, mode, backend, name) with
         {
             ProjectDir = projDir,
-            RawImagesDir = RawImagesDirBox.Text.Trim()
+            RawImagesDir = RawImagesDirBox.Text.Trim(),
+            InjectCalibrationPriors = TrainCalibrationCheck.IsChecked != false,
+            SmartAugmentations = TrainSmartAugCheck.IsChecked != false
         };
     }
 
@@ -442,6 +444,8 @@ public partial class MainWindow : Window
             PresetLargeRadio.IsChecked = profile.Preset == DitPreset.Large;
             PresetXlRadio.IsChecked = profile.Preset == DitPreset.Xl;
             SetupBackendBox.SelectedIndex = profile.Backend == ComputeTarget.CloudTpuXla ? 1 : 0;
+            TrainCalibrationCheck.IsChecked = profile.InjectCalibrationPriors;
+            TrainSmartAugCheck.IsChecked = profile.SmartAugmentations;
 
             if (!string.IsNullOrWhiteSpace(profile.RawImagesDir) && Directory.Exists(profile.RawImagesDir))
             {
@@ -1149,6 +1153,8 @@ public partial class MainWindow : Window
         };
         int maxSteps = int.TryParse(TrainStepsOverrideBox.Text, CultureInfo.InvariantCulture, out int ms) ? ms : 0;
         bool synthetic = TrainSyntheticCheck.IsChecked == true;
+        bool useCalibration = TrainCalibrationCheck.IsChecked != false;
+        bool useSmartAug = TrainSmartAugCheck.IsChecked != false;
         string? shardsOverride = string.IsNullOrWhiteSpace(ShardsDirBox.Text) ? null : ShardsDirBox.Text.Trim();
         string? rawOverride = string.IsNullOrWhiteSpace(RawImagesDirBox.Text) ? null : RawImagesDirBox.Text.Trim();
         string? valPrompt = string.IsNullOrWhiteSpace(TrainValPromptBox.Text) ? null : TrainValPromptBox.Text.Trim();
@@ -1229,7 +1235,9 @@ public partial class MainWindow : Window
                 MaxStepsOverride = maxSteps,
                 ShardsDirOverride = shardsOverride,
                 RawImagesDirOverride = rawOverride,
-                ValidationPrompt = valPrompt
+                ValidationPrompt = valPrompt,
+                InjectCalibrationPriorsOverride = useCalibration,
+                SmartAugmentationsOverride = useSmartAug
             }, log, telemetry, token);
 
             RefreshCheckpointsList();
