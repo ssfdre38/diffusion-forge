@@ -27,6 +27,23 @@ public sealed record FoundryEnvironmentReport
     public string Summary { get; init; } = "";
 }
 
+/// <summary>Live 12-sector HSV Color Wheel + 24-bin RGB Color Spectrum + White-Balance telemetry.</summary>
+public sealed record ColorScopeTelemetry
+{
+    public double[] HueTarget { get; init; } = [];
+    public double[] HueRecon { get; init; } = [];
+    public double[] SpecRTarget { get; init; } = [];
+    public double[] SpecGTarget { get; init; } = [];
+    public double[] SpecBTarget { get; init; } = [];
+    public double[] SpecRRecon { get; init; } = [];
+    public double[] SpecGRecon { get; init; } = [];
+    public double[] SpecBRecon { get; init; } = [];
+    public double WhiteBalanceCb { get; init; }
+    public double WhiteBalanceCr { get; init; }
+    public double[] RgbDelta { get; init; } = [];
+    public double ColorAccuracyPct { get; init; } = -1.0;
+}
+
 /// <summary>Structured live telemetry event parsed from @@FORGE_JSON lines during VAE or DiT training.</summary>
 public sealed record TrainingTelemetryEvent
 {
@@ -41,6 +58,7 @@ public sealed record TrainingTelemetryEvent
     public string SampleImagePath { get; init; } = "";
     public string CheckpointPath { get; init; } = "";
     public long Parameters { get; init; }
+    public ColorScopeTelemetry? Color { get; init; }
 }
 
 /// <summary>Options for launching a live from-scratch training phase inside Diffusion Forge.</summary>
@@ -172,7 +190,7 @@ public static class FoundryRuntime
         }
 
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeoutCts.CancelAfter(TimeSpan.FromSeconds(20));
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(45));
 
         string stdout = await proc.StandardOutput.ReadToEndAsync(timeoutCts.Token).ConfigureAwait(false);
         await proc.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
@@ -487,9 +505,18 @@ public static class FoundryRuntime
         if (string.IsNullOrWhiteSpace(line) || !line.StartsWith(ForgeJsonPrefix, StringComparison.Ordinal))
             return null;
 
+        return TryParseTelemetryJson(line.AsSpan(ForgeJsonPrefix.Length).ToString(), baseDir);
+    }
+
+    /// <summary>Parses a raw telemetry JSON object (shared by live @@FORGE_JSON stdout and persisted out/metrics.jsonl).</summary>
+    public static TrainingTelemetryEvent? TryParseTelemetryJson(string? json, string? baseDir = null)
+    {
+        if (string.IsNullOrWhiteSpace(json))
+            return null;
+
         try
         {
-            using var doc = JsonDocument.Parse(line.AsSpan(ForgeJsonPrefix.Length).ToString());
+            using var doc = JsonDocument.Parse(json);
             var r = doc.RootElement;
             string sampleImg = r.TryGetProperty("sample_image", out var si) ? si.GetString() ?? "" : "";
             string ckpt = r.TryGetProperty("checkpoint", out var ck) ? ck.GetString() ?? "" : "";
@@ -499,6 +526,26 @@ public static class FoundryRuntime
                     sampleImg = Path.GetFullPath(Path.Combine(baseDir, sampleImg));
                 if (!string.IsNullOrWhiteSpace(ckpt) && !Path.IsPathRooted(ckpt))
                     ckpt = Path.GetFullPath(Path.Combine(baseDir, ckpt));
+            }
+
+            ColorScopeTelemetry? color = null;
+            if (r.TryGetProperty("color", out var ce) && ce.ValueKind == JsonValueKind.Object)
+            {
+                color = new ColorScopeTelemetry
+                {
+                    HueTarget = ReadDoubleArray(ce, "hue_t"),
+                    HueRecon = ReadDoubleArray(ce, "hue_r"),
+                    SpecRTarget = ReadDoubleArray(ce, "spec_r_t"),
+                    SpecGTarget = ReadDoubleArray(ce, "spec_g_t"),
+                    SpecBTarget = ReadDoubleArray(ce, "spec_b_t"),
+                    SpecRRecon = ReadDoubleArray(ce, "spec_r_r"),
+                    SpecGRecon = ReadDoubleArray(ce, "spec_g_r"),
+                    SpecBRecon = ReadDoubleArray(ce, "spec_b_r"),
+                    WhiteBalanceCb = ce.TryGetProperty("wb_cb", out var wcb) && wcb.TryGetDouble(out double cbv) ? cbv : 0.0,
+                    WhiteBalanceCr = ce.TryGetProperty("wb_cr", out var wcr) && wcr.TryGetDouble(out double crv) ? crv : 0.0,
+                    RgbDelta = ReadDoubleArray(ce, "rgb_delta"),
+                    ColorAccuracyPct = ce.TryGetProperty("color_acc", out var ca) && ca.TryGetDouble(out double cav) ? cav : -1.0
+                };
             }
 
             return new TrainingTelemetryEvent
@@ -513,13 +560,53 @@ public static class FoundryRuntime
                 StepsPerSec = r.TryGetProperty("steps_per_sec", out var sps) && sps.TryGetDouble(out double spsv) ? spsv : 0.0,
                 SampleImagePath = sampleImg,
                 CheckpointPath = ckpt,
-                Parameters = r.TryGetProperty("params", out var pr) && pr.TryGetInt64(out long prv) ? prv : 0
+                Parameters = r.TryGetProperty("params", out var pr) && pr.TryGetInt64(out long prv) ? prv : 0,
+                Color = color
             };
         }
         catch
         {
             return null;
         }
+    }
+
+    private static double[] ReadDoubleArray(JsonElement obj, string propName)
+    {
+        if (!obj.TryGetProperty(propName, out var arr) || arr.ValueKind != JsonValueKind.Array)
+            return [];
+        var list = new double[arr.GetArrayLength()];
+        int i = 0;
+        foreach (var el in arr.EnumerateArray())
+        {
+            list[i++] = el.TryGetDouble(out double d) && double.IsFinite(d) ? d : 0.0;
+        }
+        return list;
+    }
+
+    /// <summary>Loads persisted training telemetry history from out/metrics.jsonl so loss curves & color scopes survive stops and reboots.</summary>
+    public static List<TrainingTelemetryEvent> LoadMetricsHistory(string projectDir, string? phaseFilter = null, int? stageFilter = null)
+    {
+        var result = new List<TrainingTelemetryEvent>();
+        if (string.IsNullOrWhiteSpace(projectDir)) return result;
+        try
+        {
+            string resolved = FoundryPaths.ExpandPath(projectDir);
+            string metricsPath = Path.Combine(resolved, "out", "metrics.jsonl");
+            if (!File.Exists(metricsPath)) return result;
+
+            using var fs = new FileStream(metricsPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            using var sr = new StreamReader(fs, Encoding.UTF8);
+            while (sr.ReadLine() is string line)
+            {
+                var ev = TryParseTelemetryJson(line, resolved);
+                if (ev is null || ev.EventType != "step") continue;
+                if (!string.IsNullOrWhiteSpace(phaseFilter) && !ev.Phase.Equals(phaseFilter, StringComparison.OrdinalIgnoreCase)) continue;
+                if (stageFilter.HasValue && ev.Stage != stageFilter.Value) continue;
+                result.Add(ev);
+            }
+        }
+        catch { }
+        return result;
     }
 
     private static async Task<int> RunProcessStreamingAsync(
@@ -578,7 +665,8 @@ public static class FoundryRuntime
                     }
                     else if (ev.EventType == "step")
                     {
-                        log?.Report($"[{ev.Phase.ToUpperInvariant()}{(ev.Stage > 0 ? $" S{ev.Stage}" : "")}] step {ev.Step}/{ev.TotalSteps} | loss={ev.Loss:0.00000} | lr={ev.LearningRate:0.##E-0} | {ev.StepsPerSec:0.00} step/s");
+                        string colorTag = ev.Color is { ColorAccuracyPct: >= 0 } ? $" | color={ev.Color.ColorAccuracyPct:0.0}%" : "";
+                        log?.Report($"[{ev.Phase.ToUpperInvariant()}{(ev.Stage > 0 ? $" S{ev.Stage}" : "")}] step {ev.Step}/{ev.TotalSteps} | loss={ev.Loss:0.00000}{colorTag} | lr={ev.LearningRate:0.##E-0} | {ev.StepsPerSec:0.00} step/s");
                     }
                     else if (ev.EventType == "stopped")
                     {

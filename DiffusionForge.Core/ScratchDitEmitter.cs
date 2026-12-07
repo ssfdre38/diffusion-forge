@@ -223,8 +223,48 @@ public static class ScratchDitEmitter
             from torchvision import transforms
 
 
-            def emit_event(payload: dict) -> None:
-                print("@@FORGE_JSON " + json.dumps(payload), flush=True)
+            def emit_event(payload: dict, out_dir: Optional[Path] = None) -> None:
+                line = json.dumps(payload, separators=(",", ":"))
+                print("@@FORGE_JSON " + line, flush=True)
+                if out_dir is not None and payload.get("event") == "step":
+                    try:
+                        out_dir.mkdir(parents=True, exist_ok=True)
+                        with open(out_dir / "metrics.jsonl", "a", encoding="utf-8") as mf:
+                            mf.write(line + "\n")
+                    except Exception:
+                        pass
+
+
+            def _open_rgb(raw_bytes: bytes) -> Image.Image:
+                with Image.open(io.BytesIO(raw_bytes)) as im:
+                    if im.mode == "P" or "transparency" in im.info or im.mode in ("RGBA", "LA", "PA"):
+                        return im.convert("RGBA").convert("RGB")
+                    return im.convert("RGB")
+
+
+            def _prune_step_checkpoints(ckpt_dir: Path, pattern: str, keep_recent: int = 4, milestone_every: int = 1000) -> None:
+                try:
+                    if not ckpt_dir.exists():
+                        return
+                    rx = re.compile(r"_step(\d+)")
+                    cands = []
+                    for p in ckpt_dir.glob(pattern):
+                        m = rx.search(p.name)
+                        if not m:
+                            continue
+                        st = int(m.group(1))
+                        if milestone_every > 0 and st % milestone_every == 0:
+                            continue
+                        cands.append((st, p))
+                    cands.sort(key=lambda t: t[0])
+                    if len(cands) > keep_recent:
+                        for _, old_p in cands[:-keep_recent]:
+                            try:
+                                old_p.unlink(missing_ok=True)
+                            except Exception:
+                                pass
+                except Exception:
+                    pass
 
 
             # ==================== CLEAN-ROOM VAE ====================
@@ -883,6 +923,118 @@ public static class ScratchDitEmitter
                 return F.l1_loss(F.conv2d(pg, kx, padding=1), F.conv2d(tg, kx, padding=1)) + F.l1_loss(F.conv2d(pg, ky, padding=1), F.conv2d(tg, ky, padding=1))
 
 
+            def color_tone_loss(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+                '''Differentiable BT.601 YCbCr chroma + opponent-hue + per-image RGB color-moment loss.
+                Teaches exact color tones, white balance, and saturation without altering model weights.'''
+                p = (pred.float() + 1.0) * 0.5
+                t = (target.float() + 1.0) * 0.5
+                pr, pg, pb = p[:, 0], p[:, 1], p[:, 2]
+                tr, tg, tb = t[:, 0], t[:, 1], t[:, 2]
+
+                # BT.601 chrominance channels (Cb, Cr) penalize hue/tint drift independently of luminance
+                p_cb = -0.168736 * pr - 0.331264 * pg + 0.5 * pb
+                t_cb = -0.168736 * tr - 0.331264 * tg + 0.5 * tb
+                p_cr = 0.5 * pr - 0.418688 * pg - 0.081312 * pb
+                t_cr = 0.5 * tr - 0.418688 * tg - 0.081312 * tb
+                chroma_l1 = F.l1_loss(p_cb, t_cb) + F.l1_loss(p_cr, t_cr)
+
+                # Opponent color-difference pairs anchor red/green and blue/yellow hue balance
+                opp_l1 = (F.l1_loss(pr - pg, tr - tg) + F.l1_loss(pg - pb, tg - tb) + F.l1_loss(pb - pr, tb - tr)) / 3.0
+
+                # Per-image per-channel mean & std lock global white balance and saturation range
+                p_mean, t_mean = p.mean(dim=(2, 3)), t.mean(dim=(2, 3))
+                p_std = p.var(dim=(2, 3), unbiased=False).add(1e-6).sqrt()
+                t_std = t.var(dim=(2, 3), unbiased=False).add(1e-6).sqrt()
+                moment_l1 = F.l1_loss(p_mean, t_mean) + F.l1_loss(p_std, t_std)
+
+                return chroma_l1 + 0.35 * opp_l1 + 0.5 * moment_l1
+
+
+            @torch.no_grad()
+            def compute_color_telemetry(recon: torch.Tensor, target: Optional[torch.Tensor] = None) -> dict:
+                '''Computes lightweight 12-sector Hue Wheel + 24-bin RGB Spectrum + White-Balance telemetry.'''
+                def _analyze(img: torch.Tensor):
+                    rgb = ((img.detach().float().cpu().clamp(-1.0, 1.0) + 1.0) * 0.5)
+                    # Subsample large batches to keep overhead <2ms on CPU
+                    if rgb.shape[-1] > 128:
+                        rgb = F.avg_pool2d(rgb, kernel_size=2, stride=2)
+                    r, g, b = rgb[:, 0].reshape(-1), rgb[:, 1].reshape(-1), rgb[:, 2].reshape(-1)
+                    maxc = torch.maximum(torch.maximum(r, g), b)
+                    minc = torch.minimum(torch.minimum(r, g), b)
+                    delta = maxc - minc
+
+                    # Exact HSV Hue in [0, 6) mapped to 12 wheel sectors (30 deg each)
+                    hue = torch.zeros_like(delta)
+                    nz = delta > 1e-4
+                    if nz.any():
+                        d = delta[nz]
+                        rn, gn, bn, mx = r[nz], g[nz], b[nz], maxc[nz]
+                        h = torch.zeros_like(d)
+                        m_r = mx == rn
+                        m_g = (~m_r) & (mx == gn)
+                        m_b = (~m_r) & (~m_g)
+                        h[m_r] = ((gn[m_r] - bn[m_r]) / d[m_r]) % 6.0
+                        h[m_g] = ((bn[m_g] - rn[m_g]) / d[m_g]) + 2.0
+                        h[m_b] = ((rn[m_b] - gn[m_b]) / d[m_b]) + 4.0
+                        hue[nz] = h
+                    sector = torch.clamp((hue * 2.0).long(), 0, 11)
+                    # Weight by chroma so vivid hues dominate the color wheel
+                    wheel = torch.zeros(12, dtype=torch.float32)
+                    wheel.scatter_add_(0, sector, delta)
+                    wheel = wheel / max(1.0, float(delta.numel()))
+
+                    # 24-bin RGB tonal spectrum across [0..1]
+                    spec = []
+                    for ch in (r, g, b):
+                        hist = torch.histc(ch, bins=24, min=0.0, max=1.0)
+                        hist = hist / max(1.0, float(hist.sum().item()))
+                        spec.append(hist)
+
+                    cb = (-0.168736 * r - 0.331264 * g + 0.5 * b)
+                    cr = (0.5 * r - 0.418688 * g - 0.081312 * b)
+                    mean_rgb = [float(r.mean().item()), float(g.mean().item()), float(b.mean().item())]
+                    return wheel, spec, float(cb.mean().item()), float(cr.mean().item()), mean_rgb, cb, cr
+
+                rw, rs, r_cb, r_cr, r_rgb, r_cb_px, r_cr_px = _analyze(recon)
+                if target is not None:
+                    tw, ts, t_cb, t_cr, t_rgb, t_cb_px, t_cr_px = _analyze(target)
+                    w_max = max(1e-5, float(torch.maximum(rw.max(), tw.max()).item()))
+                    s_max = max(1e-5, max(float(h.max().item()) for h in (rs + ts)))
+                    # Pixelwise chroma error + RGB spectrum overlap -> intuitive 0-100% Color Fidelity score
+                    chroma_err = float((r_cb_px - t_cb_px).abs().mean().item() + (r_cr_px - t_cr_px).abs().mean().item())
+                    spec_err = sum(float((rs[i] - ts[i]).abs().sum().item()) for i in range(3)) / 6.0
+                    acc = round(max(0.0, min(100.0, 100.0 * math.exp(-(chroma_err * 4.5 + spec_err * 0.85)))), 1)
+                    wb_cb = round(r_cb - t_cb, 4)
+                    wb_cr = round(r_cr - t_cr, 4)
+                    rgb_delta = [round(r_rgb[i] - t_rgb[i], 4) for i in range(3)]
+                    return {
+                        "hue_t": [round(float(v) / w_max, 3) for v in tw.tolist()],
+                        "hue_r": [round(float(v) / w_max, 3) for v in rw.tolist()],
+                        "spec_r_t": [round(float(v) / s_max, 3) for v in ts[0].tolist()],
+                        "spec_g_t": [round(float(v) / s_max, 3) for v in ts[1].tolist()],
+                        "spec_b_t": [round(float(v) / s_max, 3) for v in ts[2].tolist()],
+                        "spec_r_r": [round(float(v) / s_max, 3) for v in rs[0].tolist()],
+                        "spec_g_r": [round(float(v) / s_max, 3) for v in rs[1].tolist()],
+                        "spec_b_r": [round(float(v) / s_max, 3) for v in rs[2].tolist()],
+                        "wb_cb": wb_cb,
+                        "wb_cr": wb_cr,
+                        "rgb_delta": rgb_delta,
+                        "color_acc": acc,
+                    }
+                else:
+                    w_max = max(1e-5, float(rw.max().item()))
+                    s_max = max(1e-5, max(float(h.max().item()) for h in rs))
+                    return {
+                        "hue_r": [round(float(v) / w_max, 3) for v in rw.tolist()],
+                        "spec_r_r": [round(float(v) / s_max, 3) for v in rs[0].tolist()],
+                        "spec_g_r": [round(float(v) / s_max, 3) for v in rs[1].tolist()],
+                        "spec_b_r": [round(float(v) / s_max, 3) for v in rs[2].tolist()],
+                        "wb_cb": round(r_cb, 4),
+                        "wb_cr": round(r_cr, 4),
+                        "color_acc": -1.0,
+                    }
+
+
             @torch.no_grad()
             def save_grid(imgs_tensor: torch.Tensor, out_path: Path, pair_top: Optional[torch.Tensor] = None) -> str:
                 out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -955,6 +1107,7 @@ public static class ScratchDitEmitter
                 opt_tmp = opt_path.with_suffix(".pt.tmp")
                 torch.save({"step": step, "optimizer": opt.state_dict()}, opt_tmp)
                 opt_tmp.replace(opt_path)
+                _prune_step_checkpoints(out_dir / "checkpoints", f"{model_name}_vae_step*.safetensors", keep_recent=4, milestone_every=1000)
                 return latest_path
 
 
@@ -1015,33 +1168,43 @@ public static class ScratchDitEmitter
                 vae_grad_accum = max(1, (batch_size + micro_bs - 1) // micro_bs)
                 batch_stream = iter(loader.iter_batches(micro_bs, seed=args.seed + start_step)) if loader is not None else None
 
+                if start_step == 0:
+                    try:
+                        (out_dir / "metrics.jsonl").unlink(missing_ok=True)
+                    except Exception:
+                        pass
+
                 emit_event({"event": "start", "phase": "vae", "params": model.count_parameters(), "total_steps": max_steps, "resolution": resolution, "step": start_step})
                 log_every = 1 if device.type == "cpu" else max(1, args.log_every)
                 vae_save_every = (min(args.save_every, 250) if device.type == "cpu" else min(args.save_every, 1000)) if args.save_every > 0 else 0
                 if device.type == "cpu":
-                    print(f"[Kernel] Device: CPU (no CUDA GPU) | VAE {model.count_parameters() / 1e6:.1f}M params | res={resolution}px | batch={micro_bs}x{vae_grad_accum} (eff {micro_bs * vae_grad_accum}) | auto-checkpoint every {vae_save_every} steps.", flush=True)
+                    print(f"[Kernel] Device: CPU (no CUDA GPU) | VAE {model.count_parameters() / 1e6:.1f}M params | res={resolution}px | batch={micro_bs}x{vae_grad_accum} (eff {micro_bs * vae_grad_accum}) | chroma+tone loss active | auto-checkpoint every {vae_save_every} steps.", flush=True)
                 else:
-                    print(f"[Kernel] Device: CUDA ({torch.cuda.get_device_name(0)}) | VAE {model.count_parameters() / 1e6:.1f}M params | res={resolution}px | batch={micro_bs}x{vae_grad_accum} (eff {micro_bs * vae_grad_accum}) | auto-checkpoint every {vae_save_every} steps.", flush=True)
+                    print(f"[Kernel] Device: CUDA ({torch.cuda.get_device_name(0)}) | VAE {model.count_parameters() / 1e6:.1f}M params | res={resolution}px | batch={micro_bs}x{vae_grad_accum} (eff {micro_bs * vae_grad_accum}) | chroma+tone loss active | auto-checkpoint every {vae_save_every} steps.", flush=True)
 
                 warmup = min(200, max(10, max_steps // 15))
                 t0 = time.time()
                 steps_this_run = 0
                 last_completed_step = start_step
+                oom_retries = 0
                 model.train()
 
-                try:
-                    for step in range(start_step + 1, max_steps + 1):
+                step = start_step + 1
+                while step <= max_steps:
+                    sample_x_chunks, sample_r_chunks = [], []
+                    color_stats = None
+                    try:
                         lr = cosine_lr(step - 1, max_steps, base_lr, warmup)
                         for pg in opt.param_groups:
                             pg["lr"] = lr
                         opt.zero_grad(set_to_none=True)
 
                         want_sample = args.val_every > 0 and (step % args.val_every == 0 or step == max_steps)
-                        sample_x_chunks, sample_r_chunks = [], []
+                        want_log = (steps_this_run == 0) or (step % log_every == 0) or (step == max_steps) or want_sample
                         accum_loss = 0.0
                         kl_scale = kl_weight * min(1.0, float(step) / float(max(1, warmup * 2)))
 
-                        for _ in range(vae_grad_accum):
+                        for mb_idx in range(vae_grad_accum):
                             if args.synthetic:
                                 x = torch.randn(micro_bs, 3, resolution, resolution, device=device).clamp(-1.0, 1.0)
                             else:
@@ -1049,8 +1212,7 @@ public static class ScratchDitEmitter
                                 while len(decoded) < micro_bs:
                                     for b, _ in next(batch_stream):
                                         try:
-                                            with Image.open(io.BytesIO(b)) as im:
-                                                decoded.append(tf(im.convert("RGB")))
+                                            decoded.append(tf(_open_rgb(b)))
                                             if len(decoded) >= micro_bs:
                                                 break
                                         except Exception:
@@ -1059,7 +1221,7 @@ public static class ScratchDitEmitter
                                 del decoded
 
                             recon, mu, logvar = model(x)
-                            r_loss = F.l1_loss(recon, x) + 0.5 * F.mse_loss(recon, x) + 0.2 * sobel_edge_loss(recon, x)
+                            r_loss = F.l1_loss(recon, x) + 0.5 * F.mse_loss(recon, x) + 0.2 * sobel_edge_loss(recon, x) + 0.25 * color_tone_loss(recon, x)
                             kl = -0.5 * torch.mean(1.0 + logvar - mu.pow(2) - logvar.exp())
                             loss = (r_loss + kl_scale * kl) / float(vae_grad_accum)
                             loss.backward()
@@ -1069,6 +1231,9 @@ public static class ScratchDitEmitter
                                 sample_x_chunks.append(x.detach().cpu())
                                 sample_r_chunks.append(recon.detach().cpu())
 
+                            if want_log and mb_idx == vae_grad_accum - 1:
+                                color_stats = compute_color_telemetry(recon, x)
+
                             del x, recon, mu, logvar, r_loss, kl, loss
 
                         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -1076,14 +1241,18 @@ public static class ScratchDitEmitter
                         opt.zero_grad(set_to_none=True)
                         steps_this_run += 1
                         last_completed_step = step
+                        oom_retries = 0
 
                         sp = ""
                         if want_sample and sample_x_chunks:
                             sp = save_grid(torch.cat(sample_r_chunks, dim=0), out_dir / "samples" / f"vae_step_{step:06d}.png", pair_top=torch.cat(sample_x_chunks, dim=0))
                         del sample_x_chunks, sample_r_chunks
 
-                        if steps_this_run == 1 or step % log_every == 0 or step == max_steps or sp:
-                            emit_event({"event": "step", "phase": "vae", "stage": 0, "step": step, "total_steps": max_steps, "loss": round(accum_loss, 5), "lr": lr, "steps_per_sec": round(steps_this_run / max(1e-3, time.time() - t0), 2), "sample_image": sp})
+                        if want_log or sp:
+                            ev_payload = {"event": "step", "phase": "vae", "stage": 0, "step": step, "total_steps": max_steps, "loss": round(accum_loss, 5), "lr": lr, "steps_per_sec": round(steps_this_run / max(1e-3, time.time() - t0), 2), "sample_image": sp}
+                            if color_stats is not None:
+                                ev_payload["color"] = color_stats
+                            emit_event(ev_payload, out_dir=out_dir)
 
                         if steps_this_run % 25 == 0:
                             gc.collect()
@@ -1100,17 +1269,37 @@ public static class ScratchDitEmitter
                             print(f"[VAE] Graceful stop: saved resumable checkpoint at step {step:,}/{max_steps:,} -> {saved_p}", flush=True)
                             emit_event({"event": "stopped", "phase": "vae", "stage": 0, "step": step, "total_steps": max_steps, "checkpoint": str(saved_p.resolve())})
                             return
-                except RuntimeError as oom_ex:
-                    if "memory" in str(oom_ex).lower() and last_completed_step > start_step:
+
+                        step += 1
+                    except RuntimeError as oom_ex:
+                        if "memory" not in str(oom_ex).lower():
+                            raise
                         sample_x_chunks.clear()
                         sample_r_chunks.clear()
                         opt.zero_grad(set_to_none=True)
                         gc.collect()
                         if device.type == "cuda":
                             torch.cuda.empty_cache()
-                        saved_p = _save_vae_checkpoint(model, opt, vae_cfg, out_dir, model_name, last_completed_step)
-                        print(f"[VAE OOM Rescue] Saved resumable checkpoint at step {last_completed_step:,}/{max_steps:,} -> {saved_p}", flush=True)
-                    raise
+                        if last_completed_step > start_step:
+                            saved_p = _save_vae_checkpoint(model, opt, vae_cfg, out_dir, model_name, last_completed_step)
+                            print(f"[VAE OOM Rescue] Saved resumable checkpoint at step {last_completed_step:,}/{max_steps:,} -> {saved_p}", flush=True)
+                        if oom_retries < 3:
+                            oom_retries += 1
+                            if micro_bs > 1:
+                                eff_b = micro_bs * vae_grad_accum
+                                micro_bs = 1
+                                vae_grad_accum = max(1, eff_b)
+                                if loader is not None:
+                                    batch_stream = iter(loader.iter_batches(micro_bs, seed=args.seed + step))
+                            print(f"[VAE OOM Recovery] External memory pressure detected — waiting 15s and retrying step {step:,} (attempt {oom_retries}/3, batch={micro_bs}x{vae_grad_accum})...", flush=True)
+                            for _ in range(15):
+                                if _should_stop(out_dir):
+                                    _clear_stop_sentinel(out_dir)
+                                    emit_event({"event": "stopped", "phase": "vae", "stage": 0, "step": last_completed_step, "total_steps": max_steps, "checkpoint": str((out_dir / f"{model_name}_vae_latest.safetensors").resolve())})
+                                    return
+                                time.sleep(1.0)
+                            continue
+                        raise
 
                 model.eval()
                 with torch.no_grad():
@@ -1123,8 +1312,7 @@ public static class ScratchDitEmitter
                             while len(decoded) < micro_bs:
                                 for b, _ in next(batch_stream):
                                     try:
-                                        with Image.open(io.BytesIO(b)) as im:
-                                            decoded.append(tf(im.convert("RGB")))
+                                        decoded.append(tf(_open_rgb(b)))
                                         if len(decoded) >= micro_bs:
                                             break
                                     except Exception:
@@ -1267,9 +1455,11 @@ public static class ScratchDitEmitter
                 t0 = time.time()
                 steps_this_run = 0
                 last_completed_step = start_step
+                oom_retries = 0
 
-                try:
-                    for step in range(start_step + 1, max_steps + 1):
+                step = start_step + 1
+                while step <= max_steps:
+                    try:
                         lr = cosine_lr(step - 1, max_steps, base_lr, warmup)
                         for pg in opt.param_groups:
                             pg["lr"] = lr
@@ -1286,8 +1476,7 @@ public static class ScratchDitEmitter
                                 while len(px_list) < batch_size:
                                     for b, c in next(clean_stream):
                                         try:
-                                            with Image.open(io.BytesIO(b)) as im:
-                                                px_list.append(tf(im.convert("RGB")))
+                                            px_list.append(tf(_open_rgb(b)))
                                             cap_list.append(c)
                                             if len(px_list) >= batch_size:
                                                 break
@@ -1339,6 +1528,7 @@ public static class ScratchDitEmitter
                             update_ema(ema_text, text_enc, {{emaDecay}})
                         steps_this_run += 1
                         last_completed_step = step
+                        oom_retries = 0
 
                         if not is_tpu and steps_this_run % 25 == 0:
                             gc.collect()
@@ -1346,17 +1536,22 @@ public static class ScratchDitEmitter
                                 torch.cuda.empty_cache()
 
                         sp = ""
+                        dit_color = None
                         if rank == 0 and args.val_every > 0 and (step % args.val_every == 0 or step == max_steps) and vae is not None and ema_text is not None and tokenizer is not None:
                             with torch.no_grad():
                                 vi, vm = tokenizer.encode_batch(val_prompts[:4], cfg.max_text_tokens)
                                 ve = ema_text(vi.to(device), vm.to(device)).to(dtype=param_dtype)
                                 lat_out = sample_rectified_flow(ema_model, (len(val_prompts[:4]), cfg.latent_channels, lat_side, lat_side), ve, cond_mask=vm.to(device))
                                 dec_imgs = torch.cat([vae.decode(lat_out[i : i + 1].float()).cpu() for i in range(lat_out.shape[0])], dim=0)
+                                dit_color = compute_color_telemetry(dec_imgs)
                                 sp = save_grid(dec_imgs, out_dir / "samples" / f"dit_s{args.stage}_step_{step:06d}.png")
                                 del vi, vm, ve, lat_out, dec_imgs
 
                         if rank == 0 and (steps_this_run == 1 or step % dit_log_every == 0 or step == max_steps or sp):
-                            emit_event({"event": "step", "phase": "dit", "stage": args.stage, "step": step, "total_steps": max_steps, "loss": round(accum_loss, 5), "lr": lr, "steps_per_sec": round(steps_this_run / max(1e-3, time.time() - t0), 2), "sample_image": sp})
+                            ev_payload = {"event": "step", "phase": "dit", "stage": args.stage, "step": step, "total_steps": max_steps, "loss": round(accum_loss, 5), "lr": lr, "steps_per_sec": round(steps_this_run / max(1e-3, time.time() - t0), 2), "sample_image": sp}
+                            if dit_color is not None:
+                                ev_payload["color"] = dit_color
+                            emit_event(ev_payload, out_dir=out_dir)
 
                         if rank == 0 and dit_save_every > 0 and step % dit_save_every == 0 and step < max_steps:
                             _save_dit(ema_model, cfg, out_dir / "checkpoints" / f"{model_name}_s{args.stage}_step{step:07d}_ema.safetensors", model_name, step, args.stage)
@@ -1368,6 +1563,8 @@ public static class ScratchDitEmitter
                             opt_t = opt_p.with_suffix(".pt.tmp")
                             torch.save({"step": step, "optimizer": opt.state_dict()}, opt_t)
                             opt_t.replace(opt_p)
+                            _prune_step_checkpoints(out_dir / "checkpoints", f"{model_name}_s{args.stage}_step*_ema.safetensors", keep_recent=4, milestone_every=1000)
+                            _prune_step_checkpoints(out_dir / "checkpoints", f"{model_name}_s{args.stage}_step*_text_ema.safetensors", keep_recent=4, milestone_every=1000)
 
                         if not is_tpu and _should_stop(out_dir):
                             if rank == 0:
@@ -1382,17 +1579,39 @@ public static class ScratchDitEmitter
                                 print(f"[DiT S{args.stage}] Graceful stop: saved resumable checkpoint at step {step:,}/{max_steps:,} -> {latest_dit}", flush=True)
                                 emit_event({"event": "stopped", "phase": "dit", "stage": args.stage, "step": step, "total_steps": max_steps, "checkpoint": str(latest_dit.resolve())})
                             return
-                except RuntimeError as oom_ex:
-                    if not is_tpu and rank == 0 and "memory" in str(oom_ex).lower() and last_completed_step > start_step:
+
+                        step += 1
+                    except RuntimeError as oom_ex:
+                        if is_tpu or "memory" not in str(oom_ex).lower():
+                            raise
                         opt.zero_grad(set_to_none=True)
                         gc.collect()
                         if device.type == "cuda":
                             torch.cuda.empty_cache()
-                        _save_dit(ema_model, cfg, latest_dit, model_name, last_completed_step, args.stage)
-                        if ema_text is not None and text_cfg is not None:
-                            _save_text(ema_text, text_cfg, out_dir / "checkpoints" / f"{model_name}_s{args.stage}_latest_text_ema.safetensors", model_name)
-                        print(f"[DiT S{args.stage} OOM Rescue] Saved resumable checkpoint at step {last_completed_step:,}/{max_steps:,} -> {latest_dit}", flush=True)
-                    raise
+                        if rank == 0 and last_completed_step > start_step:
+                            _save_dit(ema_model, cfg, latest_dit, model_name, last_completed_step, args.stage)
+                            if ema_text is not None and text_cfg is not None:
+                                _save_text(ema_text, text_cfg, out_dir / "checkpoints" / f"{model_name}_s{args.stage}_latest_text_ema.safetensors", model_name)
+                            print(f"[DiT S{args.stage} OOM Rescue] Saved resumable checkpoint at step {last_completed_step:,}/{max_steps:,} -> {latest_dit}", flush=True)
+                        if oom_retries < 3:
+                            oom_retries += 1
+                            if batch_size > 1:
+                                eff_b = batch_size * grad_accum
+                                batch_size = 1
+                                grad_accum = max(1, eff_b)
+                                if is_cleanroom and not args.synthetic and clean_stream is not None:
+                                    clean_stream = iter(clean_loader.iter_batches(batch_size, seed=args.seed + step + rank * 997))
+                            if rank == 0:
+                                print(f"[DiT S{args.stage} OOM Recovery] External memory pressure detected — waiting 15s and retrying step {step:,} (attempt {oom_retries}/3, batch={batch_size}x{grad_accum})...", flush=True)
+                            for _ in range(15):
+                                if _should_stop(out_dir):
+                                    if rank == 0:
+                                        _clear_stop_sentinel(out_dir)
+                                        emit_event({"event": "stopped", "phase": "dit", "stage": args.stage, "step": last_completed_step, "total_steps": max_steps, "checkpoint": str(latest_dit.resolve())})
+                                    return
+                                time.sleep(1.0)
+                            continue
+                        raise
 
                 if is_tpu:
                     xm.rendezvous("haven_dit_done")
@@ -1458,7 +1677,7 @@ public static class ScratchDitEmitter
 
                 def _encode_chunk(batch_chunk):
                     nonlocal buffered
-                    px = torch.stack([tf(Image.open(io.BytesIO(b)).convert("RGB")) for b, _ in batch_chunk]).to(device=device, dtype=torch.float32)
+                    px = torch.stack([tf(_open_rgb(b)) for b, _ in batch_chunk]).to(device=device, dtype=torch.float32)
                     caps = [c for _, c in batch_chunk]
                     lats.append(((vae.encode(px).latent_dist.sample() - shift) * scale).to(torch.bfloat16).cpu())
                     tk = tok(caps, padding="max_length", truncation=True, max_length=int(raw_cfg.get("max_text_tokens", 128)), return_tensors="pt")

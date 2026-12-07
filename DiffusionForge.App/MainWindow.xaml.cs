@@ -39,6 +39,10 @@ public partial class MainWindow : Window
     private int _lossDragStartIdx;
     private double? _lossHoverX;
     private bool _suppressLossScroll;
+    private ColorScopeTelemetry? _latestColorScope;
+    private int _scopeLayoutMode; // 0 = Split, 1 = Loss Only, 2 = Color Only
+    private string _activeTelemetryPhase = "";
+    private int _activeTelemetryStage;
     private readonly ObservableCollection<PreviewThumbItem> _datasetThumbs = new();
     private readonly ObservableCollection<PreviewThumbItem> _genHistory = new();
     private List<TensorGridRow> _allTensors = new();
@@ -145,7 +149,12 @@ public partial class MainWindow : Window
 
     private async void Window_Loaded(object sender, RoutedEventArgs e)
     {
-        await Task.WhenAll(ProbeEnvQuietAsync(), AutoDetectVisionQuietAsync());
+        RedrawColorScopes();
+        string projDir = ProjectDirBox.Text.Trim();
+        await Task.WhenAll(
+            ProbeEnvQuietAsync(),
+            AutoDetectVisionQuietAsync(),
+            RefreshSidebarShardsAndMetricsAsync(projDir));
     }
 
     private void TitleBar_MouseDown(object sender, MouseButtonEventArgs e)
@@ -442,6 +451,7 @@ public partial class MainWindow : Window
             SyncProjectPaths(profile.ProjectDir, profile.ModelName);
             RefreshBlueprintPreview();
             RefreshCheckpointsList();
+            _ = RefreshSidebarShardsAndMetricsAsync(profile.ProjectDir);
             SetStatus($"Opened model project: {profile.ModelName} ({profile.ProjectDir})", "#10B981");
         }
         catch (Exception ex)
@@ -501,7 +511,73 @@ public partial class MainWindow : Window
         catch (Exception ex)
         {
             if (writeToPreview) SetupPreviewBox.Text = $"Doctor failed: {ex.Message}";
+            if (SideEnvLbl.Text.Contains("Checking", StringComparison.OrdinalIgnoreCase))
+            {
+                SideEnvLbl.Text = "Env: Click to verify";
+                if (EnvBadgeBtn.Template.FindName("EnvPillTxt", EnvBadgeBtn) is TextBlock tb) tb.Text = "Click to check Python/GPU";
+            }
         }
+    }
+
+    private void SetLiveKernelEnvBadge(string line)
+    {
+        if (string.IsNullOrWhiteSpace(line) || !line.Contains("[Kernel] Device:", StringComparison.OrdinalIgnoreCase))
+            return;
+        bool isCuda = line.Contains("Device: CUDA", StringComparison.OrdinalIgnoreCase);
+        string shortLabel = isCuda ? "CUDA Ready (Active)" : "CPU Ready (Active)";
+        if (isCuda)
+        {
+            int p0 = line.IndexOf('(');
+            int p1 = p0 >= 0 ? line.IndexOf(')', p0 + 1) : -1;
+            if (p0 >= 0 && p1 > p0 + 1)
+                shortLabel = $"CUDA Ready ({line[(p0 + 1)..p1]})";
+        }
+        Color dotColor = isCuda ? Color.FromRgb(16, 185, 129) : Color.FromRgb(6, 182, 212);
+        SideEnvLbl.Text = $"Env: {shortLabel}";
+        if (EnvBadgeBtn.Template.FindName("EnvPillTxt", EnvBadgeBtn) is TextBlock tb) tb.Text = shortLabel;
+        if (EnvBadgeBtn.Template.FindName("EnvDot", EnvBadgeBtn) is Ellipse dot) dot.Fill = new SolidColorBrush(dotColor);
+    }
+
+    private async Task RefreshSidebarShardsAndMetricsAsync(string projectDir)
+    {
+        if (string.IsNullOrWhiteSpace(projectDir)) return;
+        try
+        {
+            var (tarCount, history) = await Task.Run(() =>
+            {
+                string resolved = FoundryPaths.ExpandPath(projectDir);
+                string shardsPath = Path.Combine(resolved, "shards");
+                int tars = Directory.Exists(shardsPath) ? Directory.GetFiles(shardsPath, "*.tar").Length : 0;
+                var hist = FoundryRuntime.LoadMetricsHistory(resolved);
+                return (tars, hist);
+            });
+
+            if (tarCount > 0)
+            {
+                SideShardsLbl.Text = $"Shards: {tarCount:N0} .tar";
+            }
+
+            if (history.Count > 0 && _trainCts is null)
+            {
+                var lastEv = history[^1];
+                _activeTelemetryPhase = lastEv.Phase;
+                _activeTelemetryStage = lastEv.Stage;
+                _lossHistory.Clear();
+                foreach (var ev in history)
+                {
+                    if (!ev.Phase.Equals(lastEv.Phase, StringComparison.OrdinalIgnoreCase) || ev.Stage != lastEv.Stage)
+                        continue;
+                    if (ev.Loss > 0 && double.IsFinite(ev.Loss))
+                        _lossHistory.Add(new LossPoint(ev.Step, ev.Loss));
+                    if (ev.Color is not null)
+                        _latestColorScope = ev.Color;
+                }
+                _lossFollowLive = true;
+                RedrawLossChart();
+                RedrawColorScopes();
+            }
+        }
+        catch { }
     }
 
     private void UpdateEnvBadge(FoundryEnvironmentReport rep)
@@ -1082,7 +1158,11 @@ public partial class MainWindow : Window
         _lossViewCount = 300;
         _lossFollowLive = true;
         _lossHoverX = null;
+        _latestColorScope = null;
+        _activeTelemetryPhase = "";
+        _activeTelemetryStage = 0;
         RedrawLossChart();
+        RedrawColorScopes();
         TrainLogBox.Clear();
         TrainProgressBar.Value = 0;
         LiveStepLbl.Text = "Preparing...";
@@ -1104,20 +1184,41 @@ public partial class MainWindow : Window
             }
             TrainLogBox.AppendText(line + Environment.NewLine);
             TrainLogBox.ScrollToEnd();
+            SetLiveKernelEnvBadge(line);
         });
         var telemetry = new Progress<TrainingTelemetryEvent>(HandleTelemetry);
 
         try
         {
             // Ensure project.json & train_kernel.py exist off the UI thread (safe even for NAS project dirs)
-            await Task.Run(() =>
+            // and load any persisted metrics.jsonl history so resuming keeps the full loss curve!
+            List<TrainingTelemetryEvent> priorHistory = await Task.Run(() =>
             {
                 string resolvedProj = FoundryPaths.ExpandPath(projDir);
                 if (!File.Exists(Path.Combine(resolvedProj, "project.json")))
                 {
                     ScratchDitEmitter.Emit(currentProfile, resolvedProj);
                 }
+                return synthetic ? new List<TrainingTelemetryEvent>() : FoundryRuntime.LoadMetricsHistory(resolvedProj);
             }, token);
+
+            if (priorHistory.Count > 0)
+            {
+                var lastEv = priorHistory[^1];
+                _activeTelemetryPhase = lastEv.Phase;
+                _activeTelemetryStage = lastEv.Stage;
+                foreach (var pev in priorHistory)
+                {
+                    if (!pev.Phase.Equals(lastEv.Phase, StringComparison.OrdinalIgnoreCase) || pev.Stage != lastEv.Stage)
+                        continue;
+                    if (pev.Loss > 0 && double.IsFinite(pev.Loss))
+                        _lossHistory.Add(new LossPoint(pev.Step, pev.Loss));
+                    if (pev.Color is not null)
+                        _latestColorScope = pev.Color;
+                }
+                RedrawLossChart();
+                RedrawColorScopes();
+            }
 
             int rc = await FoundryRuntime.RunTrainingAsync(new TrainingRunOptions
             {
@@ -1186,6 +1287,33 @@ public partial class MainWindow : Window
         string tag = ev.Phase.ToUpperInvariant() + (ev.Stage > 0 ? $" S{ev.Stage}" : "");
         if (ev.EventType == "start")
         {
+            bool phaseChanged = !string.Equals(_activeTelemetryPhase, ev.Phase, StringComparison.OrdinalIgnoreCase) || _activeTelemetryStage != ev.Stage;
+            if (ev.Step == 0 || phaseChanged)
+            {
+                _lossHistory.Clear();
+                _lossViewStart = 0;
+                _lossFollowLive = true;
+                _lossHoverX = null;
+                _activeTelemetryPhase = ev.Phase;
+                _activeTelemetryStage = ev.Stage;
+                if (ev.Step > 0 && !string.IsNullOrWhiteSpace(_activeTrainProjectDir))
+                {
+                    foreach (var pev in FoundryRuntime.LoadMetricsHistory(_activeTrainProjectDir, ev.Phase, ev.Stage))
+                    {
+                        if (pev.Step <= ev.Step && pev.Loss > 0 && double.IsFinite(pev.Loss))
+                            _lossHistory.Add(new LossPoint(pev.Step, pev.Loss));
+                        if (pev.Color is not null)
+                            _latestColorScope = pev.Color;
+                    }
+                }
+                else
+                {
+                    _latestColorScope = null;
+                }
+                RedrawLossChart();
+                RedrawColorScopes();
+            }
+
             LiveStepLbl.Text = $"{tag} {ev.Step:N0}/{ev.TotalSteps:N0}";
             TrainProgressBar.Value = ev.TotalSteps > 0 ? Math.Clamp(100.0 * ev.Step / ev.TotalSteps, 0, 100) : 0;
             SetStatus($"Training {tag} ({ev.Step:N0}/{ev.TotalSteps:N0} steps)...", "#06B6D4");
@@ -1199,7 +1327,8 @@ public partial class MainWindow : Window
             if (ev.TotalSteps > 0) TrainProgressBar.Value = Math.Clamp(100.0 * ev.Step / ev.TotalSteps, 0, 100);
             if (!_gracefulStopRequested)
             {
-                SetStatus($"Training {tag} — step {ev.Step:N0}/{ev.TotalSteps:N0} | loss {ev.Loss:0.00000} | {ev.StepsPerSec:0.00} step/s", "#10B981");
+                string colorTag = ev.Color is { ColorAccuracyPct: >= 0 } ? $" | color {ev.Color.ColorAccuracyPct:0.0}%" : "";
+                SetStatus($"Training {tag} — step {ev.Step:N0}/{ev.TotalSteps:N0} | loss {ev.Loss:0.00000}{colorTag} | {ev.StepsPerSec:0.00} step/s", "#10B981");
             }
 
             if (ev.Loss > 0 && double.IsFinite(ev.Loss))
@@ -1211,6 +1340,12 @@ public partial class MainWindow : Window
                     if (_lossViewStart > 0) _lossViewStart--;
                 }
                 RedrawLossChart();
+            }
+
+            if (ev.Color is not null)
+            {
+                _latestColorScope = ev.Color;
+                RedrawColorScopes();
             }
 
             if (!string.IsNullOrWhiteSpace(ev.SampleImagePath) && File.Exists(ev.SampleImagePath))
@@ -1579,6 +1714,416 @@ public partial class MainWindow : Window
             LossRangeLbl.Text = $"steps {_lossHistory[start].Step:N0}–{_lossHistory[endIdx].Step:N0} • min {min:0.0000} • max {max:0.0000} • latest {_lossHistory[^1].Loss:0.0000}";
             LossRangeLbl.Foreground = new SolidColorBrush(Color.FromRgb(148, 163, 184));
         }
+    }
+
+    private void CycleScopeMode_Click(object sender, RoutedEventArgs e)
+    {
+        _scopeLayoutMode = (_scopeLayoutMode + 1) % 3;
+        ApplyScopeLayoutMode();
+    }
+
+    private void ApplyScopeLayoutMode()
+    {
+        if (_scopeLayoutMode == 0) // Split: Loss + Color Scope
+        {
+            LossPanelBorder.Visibility = Visibility.Visible;
+            ScopeColSplitter.Visibility = Visibility.Visible;
+            ColorScopeBorder.Visibility = Visibility.Visible;
+            LossPanelCol.Width = new GridLength(1.15, GridUnitType.Star);
+            ScopeGapCol.Width = new GridLength(10);
+            ColorScopeCol.Width = new GridLength(1.0, GridUnitType.Star);
+            ScopeModeBtn.Content = "Scope: Split";
+            ScopeModeBtnAlt.Visibility = Visibility.Collapsed;
+        }
+        else if (_scopeLayoutMode == 1) // Loss Only
+        {
+            LossPanelBorder.Visibility = Visibility.Visible;
+            ScopeColSplitter.Visibility = Visibility.Collapsed;
+            ColorScopeBorder.Visibility = Visibility.Collapsed;
+            LossPanelCol.Width = new GridLength(1.0, GridUnitType.Star);
+            ScopeGapCol.Width = new GridLength(0);
+            ColorScopeCol.Width = new GridLength(0);
+            ScopeModeBtn.Content = "Scope: Loss";
+            ScopeModeBtnAlt.Visibility = Visibility.Collapsed;
+        }
+        else // Color Only (Full-Width Vectorscope + RGB Spectrum)
+        {
+            LossPanelBorder.Visibility = Visibility.Collapsed;
+            ScopeColSplitter.Visibility = Visibility.Collapsed;
+            ColorScopeBorder.Visibility = Visibility.Visible;
+            LossPanelCol.Width = new GridLength(0);
+            ScopeGapCol.Width = new GridLength(0);
+            ColorScopeCol.Width = new GridLength(1.0, GridUnitType.Star);
+            ScopeModeBtnAlt.Visibility = Visibility.Visible;
+            ScopeModeBtnAlt.Content = "Scope: Color";
+        }
+        RedrawLossChart();
+        RedrawColorScopes();
+    }
+
+    private void ColorScope_SizeChanged(object sender, SizeChangedEventArgs e) => RedrawColorScopes();
+
+    private void RedrawColorScopes()
+    {
+        RedrawColorWheel();
+        RedrawColorSpectrum();
+        UpdateColorScopeStatsHeader();
+    }
+
+    private void UpdateColorScopeStatsHeader()
+    {
+        var c = _latestColorScope;
+        if (c is null)
+        {
+            ColorScopeStatsLbl.Text = "Awaiting color telemetry...";
+            ColorScopeStatsLbl.Foreground = new SolidColorBrush(Color.FromRgb(100, 116, 139));
+            return;
+        }
+
+        if (c.ColorAccuracyPct >= 0)
+        {
+            string deltaTxt = c.RgbDelta.Length == 3
+                ? $" • ΔRGB {c.RgbDelta[0]:+0.00;-0.00;0.00}/{c.RgbDelta[1]:+0.00;-0.00;0.00}/{c.RgbDelta[2]:+0.00;-0.00;0.00}"
+                : "";
+            ColorScopeStatsLbl.Text = $"{c.ColorAccuracyPct:0.0}% fidelity{deltaTxt}";
+            ColorScopeStatsLbl.Foreground = new SolidColorBrush(
+                c.ColorAccuracyPct >= 85.0 ? Color.FromRgb(52, 211, 153)
+                : c.ColorAccuracyPct >= 70.0 ? Color.FromRgb(34, 211, 238)
+                : Color.FromRgb(251, 191, 36));
+        }
+        else
+        {
+            ColorScopeStatsLbl.Text = $"Generated palette • Cb {c.WhiteBalanceCb:+0.00;-0.00;0.00} / Cr {c.WhiteBalanceCr:+0.00;-0.00;0.00}";
+            ColorScopeStatsLbl.Foreground = new SolidColorBrush(Color.FromRgb(148, 163, 184));
+        }
+    }
+
+    private static Color HsvToColor(double hueDeg, double sat = 0.92, double val = 0.96, byte alpha = 255)
+    {
+        double h = ((hueDeg % 360.0) + 360.0) % 360.0;
+        double c = val * sat;
+        double x = c * (1.0 - Math.Abs((h / 60.0) % 2.0 - 1.0));
+        double m = val - c;
+        (double r, double g, double b) = h switch
+        {
+            < 60 => (c, x, 0.0),
+            < 120 => (x, c, 0.0),
+            < 180 => (0.0, c, x),
+            < 240 => (0.0, x, c),
+            < 300 => (x, 0.0, c),
+            _ => (c, 0.0, x)
+        };
+        return Color.FromArgb(alpha, (byte)Math.Round((r + m) * 255), (byte)Math.Round((g + m) * 255), (byte)Math.Round((b + m) * 255));
+    }
+
+    private void RedrawColorWheel()
+    {
+        ColorWheelCanvas.Children.Clear();
+        double w = ColorWheelCanvas.ActualWidth;
+        double h = ColorWheelCanvas.ActualHeight;
+        if (w < 40 || h < 40) return;
+
+        double cx = w * 0.5;
+        double cy = h * 0.5;
+        double outerR = Math.Max(16.0, Math.Min(w, h) * 0.5 - 14.0);
+        double innerR = outerR - 5.0;
+
+        // Concentric radar rings (33%, 66%, 100%)
+        foreach (double frac in new[] { 0.33, 0.66, 1.0 })
+        {
+            double r = innerR * frac;
+            var ring = new Ellipse
+            {
+                Width = r * 2.0,
+                Height = r * 2.0,
+                Stroke = new SolidColorBrush(Color.FromRgb(30, 38, 54)),
+                StrokeThickness = 1
+            };
+            Canvas.SetLeft(ring, cx - r);
+            Canvas.SetTop(ring, cy - r);
+            ColorWheelCanvas.Children.Add(ring);
+        }
+
+        // Crosshair axes
+        ColorWheelCanvas.Children.Add(new Line { X1 = cx - innerR, X2 = cx + innerR, Y1 = cy, Y2 = cy, Stroke = new SolidColorBrush(Color.FromRgb(26, 33, 48)), StrokeThickness = 1 });
+        ColorWheelCanvas.Children.Add(new Line { X1 = cx, X2 = cx, Y1 = cy - innerR, Y2 = cy + innerR, Stroke = new SolidColorBrush(Color.FromRgb(26, 33, 48)), StrokeThickness = 1 });
+
+        // True 360-degree 12-sector HSV rainbow perimeter ring
+        const int segsPerSector = 4;
+        for (int s = 0; s < 12; s++)
+        {
+            double startDeg = s * 30.0 - 15.0;
+            var arc = new Polyline
+            {
+                Stroke = new SolidColorBrush(HsvToColor(s * 30.0, 0.90, 0.95, 225)),
+                StrokeThickness = 4.5,
+                StrokeStartLineCap = PenLineCap.Flat,
+                StrokeEndLineCap = PenLineCap.Flat
+            };
+            for (int k = 0; k <= segsPerSector; k++)
+            {
+                double deg = startDeg + 30.0 * k / segsPerSector;
+                double rad = (deg - 90.0) * Math.PI / 180.0;
+                arc.Points.Add(new Point(cx + outerR * Math.Cos(rad), cy + outerR * Math.Sin(rad)));
+            }
+            ColorWheelCanvas.Children.Add(arc);
+        }
+
+        // Primary & Secondary hue labels (R, Y, G, C, B, M)
+        (string Lbl, double Deg)[] hueLabels = [("R", 0), ("Y", 60), ("G", 120), ("C", 180), ("B", 240), ("M", 300)];
+        foreach (var (lbl, deg) in hueLabels)
+        {
+            double rad = (deg - 90.0) * Math.PI / 180.0;
+            double lx = cx + (outerR + 8.5) * Math.Cos(rad);
+            double ly = cy + (outerR + 8.5) * Math.Sin(rad);
+            var tb = new TextBlock
+            {
+                Text = lbl,
+                FontSize = 8.5,
+                FontWeight = FontWeights.Bold,
+                Foreground = new SolidColorBrush(HsvToColor(deg, 0.80, 0.95, 220))
+            };
+            Canvas.SetLeft(tb, lx - 4.0);
+            Canvas.SetTop(tb, ly - 5.5);
+            ColorWheelCanvas.Children.Add(tb);
+        }
+
+        var c = _latestColorScope;
+        if (c is null)
+        {
+            // Idle calibration dot in center
+            var idleDot = new Ellipse { Width = 6, Height = 6, Fill = new SolidColorBrush(Color.FromRgb(71, 85, 105)) };
+            Canvas.SetLeft(idleDot, cx - 3);
+            Canvas.SetTop(idleDot, cy - 3);
+            ColorWheelCanvas.Children.Add(idleDot);
+            return;
+        }
+
+        // Target 12-sector hue/chroma polygon (dashed reference)
+        if (c.HueTarget.Length == 12)
+        {
+            var tPoly = new Polygon
+            {
+                Stroke = new SolidColorBrush(Color.FromArgb(190, 226, 232, 240)),
+                StrokeThickness = 1.25,
+                StrokeDashArray = [3, 2],
+                Fill = new SolidColorBrush(Color.FromArgb(22, 226, 232, 240))
+            };
+            for (int i = 0; i < 12; i++)
+            {
+                double rad = (i * 30.0 - 90.0) * Math.PI / 180.0;
+                double r = Math.Max(4.0, innerR * 0.92 * Math.Clamp(c.HueTarget[i], 0.0, 1.0));
+                tPoly.Points.Add(new Point(cx + r * Math.Cos(rad), cy + r * Math.Sin(rad)));
+            }
+            ColorWheelCanvas.Children.Add(tPoly);
+        }
+
+        // Model reconstruction 12-sector hue/chroma polygon + hue-colored vertex dots
+        if (c.HueRecon.Length == 12)
+        {
+            var rPoly = new Polygon
+            {
+                Stroke = new SolidColorBrush(Color.FromRgb(34, 211, 238)),
+                StrokeThickness = 1.75,
+                StrokeLineJoin = PenLineJoin.Round,
+                Fill = new SolidColorBrush(Color.FromArgb(55, 6, 182, 212))
+            };
+            for (int i = 0; i < 12; i++)
+            {
+                double rad = (i * 30.0 - 90.0) * Math.PI / 180.0;
+                double r = Math.Max(4.0, innerR * 0.92 * Math.Clamp(c.HueRecon[i], 0.0, 1.0));
+                double px = cx + r * Math.Cos(rad);
+                double py = cy + r * Math.Sin(rad);
+                rPoly.Points.Add(new Point(px, py));
+            }
+            ColorWheelCanvas.Children.Add(rPoly);
+
+            for (int i = 0; i < 12; i++)
+            {
+                double rad = (i * 30.0 - 90.0) * Math.PI / 180.0;
+                double r = Math.Max(4.0, innerR * 0.92 * Math.Clamp(c.HueRecon[i], 0.0, 1.0));
+                var vDot = new Ellipse
+                {
+                    Width = 4.5,
+                    Height = 4.5,
+                    Fill = new SolidColorBrush(HsvToColor(i * 30.0, 0.92, 1.0))
+                };
+                Canvas.SetLeft(vDot, cx + r * Math.Cos(rad) - 2.25);
+                Canvas.SetTop(vDot, cy + r * Math.Sin(rad) - 2.25);
+                ColorWheelCanvas.Children.Add(vDot);
+            }
+        }
+
+        // White-Balance drift needle from center aligned to R(0 deg), G(120 deg), B(240 deg)
+        double vx = 0.0, vy = 0.0;
+        if (c.RgbDelta.Length == 3)
+        {
+            double[] primDeg = [0.0, 120.0, 240.0];
+            for (int ch = 0; ch < 3; ch++)
+            {
+                double rad = (primDeg[ch] - 90.0) * Math.PI / 180.0;
+                vx += c.RgbDelta[ch] * Math.Cos(rad);
+                vy += c.RgbDelta[ch] * Math.Sin(rad);
+            }
+        }
+        else
+        {
+            vx = -c.WhiteBalanceCb;
+            vy = -c.WhiteBalanceCr;
+        }
+        double mag = Math.Sqrt(vx * vx + vy * vy);
+        double scale = Math.Min(innerR * 0.72, mag * innerR * 4.5);
+        double wx = mag > 1e-6 ? cx + (vx / mag) * scale : cx;
+        double wy = mag > 1e-6 ? cy + (vy / mag) * scale : cy;
+        bool balanced = mag < 0.025;
+        Color wbColor = balanced ? Color.FromRgb(16, 185, 129) : Color.FromRgb(245, 158, 11);
+
+        if (scale > 2.5)
+        {
+            ColorWheelCanvas.Children.Add(new Line
+            {
+                X1 = cx, Y1 = cy, X2 = wx, Y2 = wy,
+                Stroke = new SolidColorBrush(wbColor),
+                StrokeThickness = 1.6
+            });
+        }
+        var wbDot = new Ellipse
+        {
+            Width = 7.5,
+            Height = 7.5,
+            Fill = new SolidColorBrush(wbColor),
+            Stroke = new SolidColorBrush(Color.FromRgb(15, 19, 28)),
+            StrokeThickness = 1.4
+        };
+        Canvas.SetLeft(wbDot, wx - 3.75);
+        Canvas.SetTop(wbDot, wy - 3.75);
+        ColorWheelCanvas.Children.Add(wbDot);
+    }
+
+    private void RedrawColorSpectrum()
+    {
+        ColorSpectrumCanvas.Children.Clear();
+        double w = ColorSpectrumCanvas.ActualWidth;
+        double h = ColorSpectrumCanvas.ActualHeight;
+        if (w < 40 || h < 32) return;
+
+        double left = 6.0;
+        double right = w - 6.0;
+        double top = 16.0;
+        double bottom = h - 14.0;
+        double plotW = Math.Max(1.0, right - left);
+        double plotH = Math.Max(1.0, bottom - top);
+
+        // Subtle horizontal + vertical tonal gridlines (Shadows / Midtones / Highlights)
+        for (int g = 0; g <= 2; g++)
+        {
+            double gy = top + plotH * g / 2.0;
+            ColorSpectrumCanvas.Children.Add(new Line { X1 = left, X2 = right, Y1 = gy, Y2 = gy, Stroke = new SolidColorBrush(Color.FromRgb(26, 33, 48)), StrokeThickness = 1 });
+        }
+        foreach (double fx in new[] { 0.25, 0.5, 0.75 })
+        {
+            double gx = left + plotW * fx;
+            ColorSpectrumCanvas.Children.Add(new Line { X1 = gx, X2 = gx, Y1 = top, Y2 = bottom, Stroke = new SolidColorBrush(Color.FromRgb(24, 30, 44)), StrokeThickness = 1 });
+        }
+
+        // Bottom luminance + spectrum reference strip
+        var strip = new Rectangle
+        {
+            Width = plotW,
+            Height = 4,
+            RadiusX = 2,
+            RadiusY = 2,
+            Fill = new LinearGradientBrush(new GradientStopCollection
+            {
+                new GradientStop(Color.FromRgb(20, 24, 34), 0.0),
+                new GradientStop(Color.FromRgb(239, 68, 68), 0.22),
+                new GradientStop(Color.FromRgb(245, 158, 11), 0.38),
+                new GradientStop(Color.FromRgb(16, 185, 129), 0.56),
+                new GradientStop(Color.FromRgb(6, 182, 212), 0.72),
+                new GradientStop(Color.FromRgb(59, 130, 246), 0.86),
+                new GradientStop(Color.FromRgb(241, 245, 249), 1.0)
+            }, new Point(0, 0), new Point(1, 0))
+        };
+        Canvas.SetLeft(strip, left);
+        Canvas.SetTop(strip, h - 8.5);
+        ColorSpectrumCanvas.Children.Add(strip);
+
+        // Compact header legend
+        var legend = new TextBlock
+        {
+            Text = "RGB SPECTRUM   — Recon   -- Target",
+            FontSize = 8.5,
+            Foreground = new SolidColorBrush(Color.FromRgb(100, 116, 139))
+        };
+        Canvas.SetLeft(legend, left);
+        Canvas.SetTop(legend, 2);
+        ColorSpectrumCanvas.Children.Add(legend);
+
+        var c = _latestColorScope;
+        if (c is null || c.SpecRRecon.Length < 2)
+        {
+            var hint = new TextBlock
+            {
+                Text = "Waiting for step color spectrum...",
+                FontSize = 10,
+                Foreground = new SolidColorBrush(Color.FromRgb(71, 85, 105))
+            };
+            Canvas.SetLeft(hint, left + 8);
+            Canvas.SetTop(hint, top + plotH * 0.4);
+            ColorSpectrumCanvas.Children.Add(hint);
+            return;
+        }
+
+        void DrawChannel(double[] reconBins, double[] targetBins, Color strokeCol)
+        {
+            int n = reconBins.Length;
+            if (n < 2) return;
+
+            if (targetBins.Length == n)
+            {
+                var tLine = new Polyline
+                {
+                    Stroke = new SolidColorBrush(Color.FromArgb(145, strokeCol.R, strokeCol.G, strokeCol.B)),
+                    StrokeThickness = 1.15,
+                    StrokeDashArray = [3, 2],
+                    StrokeLineJoin = PenLineJoin.Round
+                };
+                for (int i = 0; i < n; i++)
+                {
+                    double x = left + plotW * i / (n - 1);
+                    double y = bottom - plotH * Math.Clamp(targetBins[i], 0.0, 1.0);
+                    tLine.Points.Add(new Point(x, y));
+                }
+                ColorSpectrumCanvas.Children.Add(tLine);
+            }
+
+            var fill = new Polygon
+            {
+                Fill = new SolidColorBrush(Color.FromArgb(34, strokeCol.R, strokeCol.G, strokeCol.B))
+            };
+            var line = new Polyline
+            {
+                Stroke = new SolidColorBrush(strokeCol),
+                StrokeThickness = 1.75,
+                StrokeLineJoin = PenLineJoin.Round
+            };
+            fill.Points.Add(new Point(left, bottom));
+            for (int i = 0; i < n; i++)
+            {
+                double x = left + plotW * i / (n - 1);
+                double y = bottom - plotH * Math.Clamp(reconBins[i], 0.0, 1.0);
+                var pt = new Point(x, y);
+                fill.Points.Add(pt);
+                line.Points.Add(pt);
+            }
+            fill.Points.Add(new Point(right, bottom));
+            ColorSpectrumCanvas.Children.Add(fill);
+            ColorSpectrumCanvas.Children.Add(line);
+        }
+
+        DrawChannel(c.SpecRRecon, c.SpecRTarget, Color.FromRgb(239, 68, 68));
+        DrawChannel(c.SpecGRecon, c.SpecGTarget, Color.FromRgb(16, 185, 129));
+        DrawChannel(c.SpecBRecon, c.SpecBTarget, Color.FromRgb(59, 130, 246));
     }
 
     // ==================== TAB 4: GENERATE & TEST ====================

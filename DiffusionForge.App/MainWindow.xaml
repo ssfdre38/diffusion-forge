@@ -1270,37 +1270,77 @@
 
                             <Grid Grid.Column="0">
                                 <Grid.RowDefinitions>
-                                    <RowDefinition Height="170" MinHeight="110"/>
+                                    <RowDefinition Height="218" MinHeight="135"/>
                                     <RowDefinition Height="10"/>
                                     <RowDefinition Height="*" MinHeight="120"/>
                                 </Grid.RowDefinitions>
-                                <Border Grid.Row="0" Background="#141923" BorderBrush="#262C3A" BorderThickness="1" CornerRadius="8" Padding="10">
-                                    <DockPanel>
-                                        <DockPanel DockPanel.Dock="Top" Margin="0,0,0,5">
-                                            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="8,0,0,0">
-                                                <Button Content="-" Style="{StaticResource MiniChartBtn}" Click="LossZoomOut_Click" ToolTip="Zoom out (show more steps)"/>
-                                                <Button Content="+" Style="{StaticResource MiniChartBtn}" Click="LossZoomIn_Click" ToolTip="Zoom in (fewer steps)"/>
-                                                <Button Content="All" Style="{StaticResource MiniChartBtn}" Click="LossFitAll_Click" ToolTip="Fit entire training run from step 1"/>
-                                                <Button x:Name="LossLiveBtn" Content="Live" Style="{StaticResource MiniChartBtn}" Click="LossLive_Click" ToolTip="Snap to latest step and auto-follow"/>
-                                            </StackPanel>
-                                            <TextBlock DockPanel.Dock="Left" Text="LIVE LOSS CURVE" FontSize="10" FontWeight="Bold" Foreground="#06B6D4" VerticalAlignment="Center" Margin="0,0,8,0"/>
-                                            <TextBlock x:Name="LossRangeLbl" Text="Waiting for telemetry..." FontSize="10" Foreground="#94A3B8" VerticalAlignment="Center" HorizontalAlignment="Right" TextTrimming="CharacterEllipsis"/>
+                                <Grid Grid.Row="0">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition x:Name="LossPanelCol" Width="1.15*" MinWidth="0"/>
+                                        <ColumnDefinition x:Name="ScopeGapCol" Width="10"/>
+                                        <ColumnDefinition x:Name="ColorScopeCol" Width="*" MinWidth="0"/>
+                                    </Grid.ColumnDefinitions>
+
+                                    <!-- Live Loss Curve Card -->
+                                    <Border x:Name="LossPanelBorder" Grid.Column="0" Background="#141923" BorderBrush="#262C3A" BorderThickness="1" CornerRadius="8" Padding="10">
+                                        <DockPanel>
+                                            <DockPanel DockPanel.Dock="Top" Margin="0,0,0,5">
+                                                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="6,0,0,0">
+                                                    <Button Content="-" Style="{StaticResource MiniChartBtn}" Click="LossZoomOut_Click" ToolTip="Zoom out (show more steps)"/>
+                                                    <Button Content="+" Style="{StaticResource MiniChartBtn}" Click="LossZoomIn_Click" ToolTip="Zoom in (fewer steps)"/>
+                                                    <Button Content="All" Style="{StaticResource MiniChartBtn}" Click="LossFitAll_Click" ToolTip="Fit entire training run from step 1"/>
+                                                    <Button x:Name="LossLiveBtn" Content="Live" Style="{StaticResource MiniChartBtn}" Click="LossLive_Click" ToolTip="Snap to latest step and auto-follow"/>
+                                                    <Button x:Name="ScopeModeBtn" Content="Scope: Split" Style="{StaticResource MiniChartBtn}" Margin="6,0,0,0" Click="CycleScopeMode_Click" ToolTip="Toggle Loss + Color Scope layout (Split / Loss Only / Color Only)"/>
+                                                </StackPanel>
+                                                <TextBlock DockPanel.Dock="Left" Text="LIVE LOSS CURVE" FontSize="10" FontWeight="Bold" Foreground="#06B6D4" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                                <TextBlock x:Name="LossRangeLbl" Text="Waiting for telemetry..." FontSize="10" Foreground="#94A3B8" VerticalAlignment="Center" HorizontalAlignment="Right" TextTrimming="CharacterEllipsis"/>
+                                            </DockPanel>
+                                            <ScrollBar x:Name="LossChartScroll" DockPanel.Dock="Bottom" Orientation="Horizontal" Margin="0,5,0,0"
+                                                       Minimum="0" Maximum="0" Value="0" ViewportSize="1" IsEnabled="False"
+                                                       ValueChanged="LossChartScroll_ValueChanged"/>
+                                            <Border Background="#0F131C" BorderBrush="#1E2636" BorderThickness="1" CornerRadius="5">
+                                                <Canvas x:Name="LossChartCanvas" Background="Transparent" ClipToBounds="True" Cursor="SizeWE"
+                                                        ToolTip="Drag or use scrollbar to pan history • Mouse wheel to zoom • Shift+Wheel to scroll • Hover for exact step &amp; loss"
+                                                        SizeChanged="LossChart_SizeChanged"
+                                                        MouseWheel="LossChart_MouseWheel"
+                                                        MouseLeftButtonDown="LossChart_MouseLeftButtonDown"
+                                                        MouseMove="LossChart_MouseMove"
+                                                        MouseLeftButtonUp="LossChart_MouseLeftButtonUp"
+                                                        MouseLeave="LossChart_MouseLeave"/>
+                                            </Border>
                                         </DockPanel>
-                                        <ScrollBar x:Name="LossChartScroll" DockPanel.Dock="Bottom" Orientation="Horizontal" Margin="0,5,0,0"
-                                                   Minimum="0" Maximum="0" Value="0" ViewportSize="1" IsEnabled="False"
-                                                   ValueChanged="LossChartScroll_ValueChanged"/>
-                                        <Border Background="#0F131C" BorderBrush="#1E2636" BorderThickness="1" CornerRadius="5">
-                                            <Canvas x:Name="LossChartCanvas" Background="Transparent" ClipToBounds="True" Cursor="SizeWE"
-                                                    ToolTip="Drag or use scrollbar to pan history • Mouse wheel to zoom • Shift+Wheel to scroll • Hover for exact step &amp; loss"
-                                                    SizeChanged="LossChart_SizeChanged"
-                                                    MouseWheel="LossChart_MouseWheel"
-                                                    MouseLeftButtonDown="LossChart_MouseLeftButtonDown"
-                                                    MouseMove="LossChart_MouseMove"
-                                                    MouseLeftButtonUp="LossChart_MouseLeftButtonUp"
-                                                    MouseLeave="LossChart_MouseLeave"/>
-                                        </Border>
-                                    </DockPanel>
-                                </Border>
+                                    </Border>
+
+                                    <GridSplitter x:Name="ScopeColSplitter" Grid.Column="1" Style="{StaticResource DarkSplitter}" ResizeDirection="Columns"/>
+
+                                    <!-- Live Color Wheel (Vectorscope) + RGB Color Spectrum Graph -->
+                                    <Border x:Name="ColorScopeBorder" Grid.Column="2" Background="#141923" BorderBrush="#262C3A" BorderThickness="1" CornerRadius="8" Padding="10">
+                                        <DockPanel>
+                                            <DockPanel DockPanel.Dock="Top" Margin="0,0,0,5">
+                                                <Button x:Name="ScopeModeBtnAlt" DockPanel.Dock="Right" Content="Split" Style="{StaticResource MiniChartBtn}" Visibility="Collapsed" Margin="6,0,0,0" Click="CycleScopeMode_Click" ToolTip="Return to Split view (Loss + Color Scope)"/>
+                                                <TextBlock DockPanel.Dock="Left" Text="COLOR WHEEL &amp; SPECTRUM" FontSize="10" FontWeight="Bold" Foreground="#EC4899" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                                <TextBlock x:Name="ColorScopeStatsLbl" Text="Awaiting color telemetry..." FontSize="10" Foreground="#94A3B8" VerticalAlignment="Center" HorizontalAlignment="Right" TextTrimming="CharacterEllipsis"/>
+                                            </DockPanel>
+                                            <Grid>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="154" MinWidth="120"/>
+                                                    <ColumnDefinition Width="8"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                </Grid.ColumnDefinitions>
+                                                <Border Grid.Column="0" Background="#0F131C" BorderBrush="#1E2636" BorderThickness="1" CornerRadius="5" Padding="2">
+                                                    <Canvas x:Name="ColorWheelCanvas" Background="Transparent" ClipToBounds="True"
+                                                            ToolTip="12-sector HSV Hue Vectorscope • Dashed = Target Batch, Solid = Model Recon, Center Dot = White-Balance Shift"
+                                                            SizeChanged="ColorScope_SizeChanged"/>
+                                                </Border>
+                                                <Border Grid.Column="2" Background="#0F131C" BorderBrush="#1E2636" BorderThickness="1" CornerRadius="5" Padding="2">
+                                                    <Canvas x:Name="ColorSpectrumCanvas" Background="Transparent" ClipToBounds="True"
+                                                            ToolTip="24-bin RGB Tonal Spectrum Graph (Shadows -> Midtones -> Highlights) • Solid = Model Recon, Dashed = Target Batch"
+                                                            SizeChanged="ColorScope_SizeChanged"/>
+                                                </Border>
+                                            </Grid>
+                                        </DockPanel>
+                                    </Border>
+                                </Grid>
                                 <GridSplitter Grid.Row="1" Style="{StaticResource DarkHorizontalSplitter}" ResizeDirection="Rows"/>
                                 <Border Grid.Row="2" Background="#141923" BorderBrush="#262C3A" BorderThickness="1" CornerRadius="8" Padding="10">
                                     <TextBox x:Name="TrainLogBox" IsReadOnly="True" AcceptsReturn="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" Background="#0F131C" FontFamily="Consolas" FontSize="11.5" BorderThickness="0"/>

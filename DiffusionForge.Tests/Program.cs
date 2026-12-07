@@ -307,6 +307,8 @@ public static class TestRunner
             "train_kernel.py must use unlimited constant-RAM StreamingSampleLoader with zero 16K cap");
         Assert(kernel.Contains("all_clean_captions"), "Tokenizer must stream across all captions before multi-chip sharding");
         Assert(kernel.Contains("sample_rectified_flow") && kernel.Contains("not p.name.endswith(\"_text_ema.safetensors\")"), "Missing Rectified Flow sampler or _text_ema exclusion");
+        Assert(kernel.Contains("def color_tone_loss(") && kernel.Contains("def compute_color_telemetry("), "Missing chroma/color-tone loss or color telemetry in train_kernel.py");
+        Assert(kernel.Contains("def _prune_step_checkpoints(") && kernel.Contains("def _open_rgb(") && kernel.Contains("metrics.jsonl"), "Missing checkpoint retention, palette-safe _open_rgb, or metrics.jsonl persistence");
 
         var tpuBundle = ScratchDitEmitter.Emit(
             DitBlueprint.CreatePreset(DitPreset.Base, FoundryMode.HybridOpenLatent, ComputeTarget.CloudTpuXla, "my_tpu"),
@@ -357,6 +359,29 @@ public static class TestRunner
         var stopEv = FoundryRuntime.TryParseTelemetryLine(stopLine, Path.GetTempPath());
         Assert(stopEv is not null && stopEv.EventType == "stopped" && stopEv.Phase == "vae" && stopEv.Step == 125 && Path.IsPathRooted(stopEv.CheckpointPath),
             "Failed to parse graceful-stop telemetry event");
+
+        string colorLine = """@@FORGE_JSON {"event":"step","phase":"vae","stage":0,"step":42,"total_steps":1000,"loss":0.1842,"lr":0.0002,"steps_per_sec":0.03,"color":{"hue_t":[0.8,0.5,0.2,0.1,0.1,0.1,0.2,0.3,0.4,0.2,0.3,0.6],"hue_r":[0.78,0.48,0.22,0.1,0.1,0.1,0.2,0.28,0.38,0.2,0.31,0.58],"spec_r_t":[0.1,0.5,0.9,0.2],"spec_g_t":[0.1,0.6,0.8,0.2],"spec_b_t":[0.2,0.5,0.7,0.3],"spec_r_r":[0.1,0.52,0.88,0.21],"spec_g_r":[0.1,0.58,0.82,0.19],"spec_b_r":[0.19,0.51,0.69,0.28],"wb_cb":-0.012,"wb_cr":0.008,"rgb_delta":[0.01,-0.005,-0.015],"color_acc":91.4}}""";
+        var cEv = FoundryRuntime.TryParseTelemetryLine(colorLine, Path.GetTempPath());
+        Assert(cEv is not null && cEv.Color is not null && cEv.Color.HueTarget.Length == 12 && cEv.Color.HueRecon.Length == 12
+            && cEv.Color.SpecRRecon.Length == 4 && cEv.Color.RgbDelta.Length == 3 && Math.Abs(cEv.Color.ColorAccuracyPct - 91.4) < 0.05,
+            "Failed to parse ColorScopeTelemetry (color wheel + RGB spectrum + fidelity)");
+
+        string tmpProj = Path.Combine(Path.GetTempPath(), $"df_metrics_test_{Guid.NewGuid():N}");
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(tmpProj, "out"));
+            File.WriteAllLines(Path.Combine(tmpProj, "out", "metrics.jsonl"), [
+                colorLine["@@FORGE_JSON ".Length..],
+                line["@@FORGE_JSON ".Length..]
+            ]);
+            var vaeHist = FoundryRuntime.LoadMetricsHistory(tmpProj, "vae", 0);
+            Assert(vaeHist.Count == 1 && vaeHist[0].Step == 42 && vaeHist[0].Color is { ColorAccuracyPct: > 90.0 },
+                "LoadMetricsHistory failed to filter and restore persisted VAE color telemetry");
+        }
+        finally
+        {
+            try { if (Directory.Exists(tmpProj)) Directory.Delete(tmpProj, recursive: true); } catch { }
+        }
     }
 
     private static void TestModelPackager(string root)
