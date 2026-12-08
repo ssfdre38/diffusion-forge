@@ -38,6 +38,9 @@ public static class TestRunner
             Test("NativeImageGeneratorEndToEndCleanRoomAndPortableBundle", () => TestNativeImageGeneratorEndToEnd(tempRoot));
             Test("NativeHttpApiServerOpenAiGenerationAuthAndForgeEndpoints", () => TestNativeHttpApiServerEndToEndAsync(tempRoot).GetAwaiter().GetResult());
             Test("Wd14OnnxTaggerPresetsTagFormattingWorkerAndJsonParser", () => TestWd14OnnxTagger(tempRoot));
+            Test("NativeAutogradFiniteDifferenceGradientChecks", TestNativeAutogradGradients);
+            Test("NativeImageDecoderAndLiveOnnxWd14ZeroPython", () => TestNativeImageDecoderAndWd14Async(tempRoot).GetAwaiter().GetResult());
+            Test("NativeScratchTrainerZeroPythonEndToEndAndGenerateAndPackage", () => TestNativeScratchTrainerEndToEndAsync(tempRoot).GetAwaiter().GetResult());
         }
         finally
         {
@@ -878,6 +881,403 @@ public static class TestRunner
         var caps = PosixTarWriter.EnumerateTextEntries(tarPath).ToList();
         Assert(caps.Count == 2 && caps[0] == "cobalt mountain sunrise" && caps[1] == "neon cyberpunk skyline",
             $"Seek-only tar text enumeration mismatch: [{string.Join(" | ", caps)}]");
+    }
+
+    private static void TestNativeAutogradGradients()
+    {
+        var rng = new Random(2026);
+        float[] RandArr(int n, float s = 0.6f) => Enumerable.Range(0, n).Select(_ => (float)((rng.NextDouble() * 2.0 - 1.0) * s)).ToArray();
+
+        static void CheckGrad(string label, float[] targetArr, float[] analGrad, Func<double> evalScalar, float eps = 1e-3f, double maxRel = 2.5e-2, double absTol = 1.5e-3)
+        {
+            int checks = Math.Min(targetArr.Length, 12);
+            int step = Math.Max(1, targetArr.Length / checks);
+            for (int idx = 0; idx < targetArr.Length; idx += step)
+            {
+                float orig = targetArr[idx];
+                targetArr[idx] = orig + eps;
+                double fPlus = evalScalar();
+                targetArr[idx] = orig - eps;
+                double fMinus = evalScalar();
+                targetArr[idx] = orig;
+
+                double num = (fPlus - fMinus) / (2.0 * eps);
+                double ana = analGrad[idx];
+                double err = Math.Abs(num - ana);
+                double denom = Math.Max(1.0, Math.Max(Math.Abs(num), Math.Abs(ana)));
+                Assert(err <= absTol || (err / denom) <= maxRel,
+                    $"{label}[{idx}] grad mismatch: analytical={ana:G6}, numerical={num:G6}, err={err:G4}");
+            }
+        }
+
+        // 1. Conv2d 3x3 stride=2 (dX, dW, dB)
+        {
+            int inCh = 3, outCh = 4, h = 6, w = 6;
+            float[] x = RandArr(inCh * h * w);
+            var pw = new NativeParam("w", [outCh, inCh, 3, 3], RandArr(outCh * inCh * 9, 0.3f));
+            var pb = new NativeParam("b", [outCh], RandArr(outCh, 0.2f));
+            float[] y0 = NativeAutogradMath.Conv2dForward(x, inCh, h, w, pw, pb, outCh, 3, 2, 1, out int oh, out int ow);
+            float[] proj = RandArr(y0.Length);
+            double Eval() { float[] y = NativeAutogradMath.Conv2dForward(x, inCh, h, w, pw, pb, outCh, 3, 2, 1, out _, out _); return Enumerable.Range(0, y.Length).Sum(i => (double)y[i] * proj[i]); }
+            float[] dX = NativeAutogradMath.Conv2dBackward(x, proj, inCh, h, w, pw, pb, outCh, 3, 2, 1);
+            CheckGrad("Conv3x3s2.dX", x, dX, Eval);
+            CheckGrad("Conv3x3s2.dW", pw.Data, pw.Grad, Eval);
+            CheckGrad("Conv3x3s2.dB", pb.Data, pb.Grad, Eval);
+        }
+
+        // 2. GroupNorm + SiLU + UpsampleNearest2x
+        {
+            int ch = 4, h = 4, w = 4;
+            float[] x = RandArr(ch * h * w);
+            var gam = new NativeParam("g", [ch], RandArr(ch, 0.5f).Select(v => v + 1f).ToArray());
+            var bet = new NativeParam("b", [ch], RandArr(ch, 0.2f));
+            float[] y0 = NativeAutogradMath.UpsampleNearest2xForward(NativeAutogradMath.SiluForward(NativeAutogradMath.GroupNormForward(x, ch, h, w, gam, bet, out float[] gm, out float[] gis)), ch, h, w);
+            float[] proj = RandArr(y0.Length);
+            double Eval()
+            {
+                float[] gn = NativeAutogradMath.GroupNormForward(x, ch, h, w, gam, bet, out _, out _);
+                float[] y = NativeAutogradMath.UpsampleNearest2xForward(NativeAutogradMath.SiluForward(gn), ch, h, w);
+                return Enumerable.Range(0, y.Length).Sum(i => (double)y[i] * proj[i]);
+            }
+            float[] gnFwd = NativeAutogradMath.GroupNormForward(x, ch, h, w, gam, bet, out gm, out gis);
+            float[] dUp = NativeAutogradMath.UpsampleNearest2xBackward(proj, ch, h, w);
+            float[] dSi = NativeAutogradMath.SiluBackward(gnFwd, dUp);
+            float[] dX = NativeAutogradMath.GroupNormBackward(x, dSi, ch, h, w, gam, bet, gm, gis);
+            CheckGrad("GN+SiLU+Up.dX", x, dX, Eval);
+            CheckGrad("GN+SiLU+Up.dGamma", gam.Data, gam.Grad, Eval);
+            CheckGrad("GN+SiLU+Up.dBeta", bet.Data, bet.Grad, Eval);
+        }
+
+        // 3. HeadRmsNorm + 2D Axial RoPE + MultiHeadAttention (with mask)
+        {
+            int gh = 2, gw = 2, nTok = 4, numHeads = 2, hd = 4, d = numHeads * hd;
+            var (cos, sin) = NativeAutogradMath.Build2dRope(gh, gw, hd, 10000f);
+            float[] qRaw = RandArr(nTok * d), kRaw = RandArr(nTok * d), v = RandArr(nTok * d);
+            var qnW = new NativeParam("qn", [hd], RandArr(hd, 0.3f).Select(x => x + 1f).ToArray());
+            var knW = new NativeParam("kn", [hd], RandArr(hd, 0.3f).Select(x => x + 1f).ToArray());
+            bool[] mask = [true, true, true, false];
+            float scale = 1f / MathF.Sqrt(hd);
+            float[] q = NativeAutogradMath.HeadRmsNormForward(qRaw, nTok, numHeads, hd, qnW, cos, sin, out float[] qi);
+            float[] k = NativeAutogradMath.HeadRmsNormForward(kRaw, nTok, numHeads, hd, knW, cos, sin, out float[] ki);
+            float[] aOut = NativeAutogradMath.MultiHeadAttentionForward(q, k, v, nTok, nTok, numHeads, hd, scale, mask, out float[] aw);
+            float[] proj = RandArr(aOut.Length);
+            double Eval()
+            {
+                float[] qq = NativeAutogradMath.HeadRmsNormForward(qRaw, nTok, numHeads, hd, qnW, cos, sin, out _);
+                float[] kk = NativeAutogradMath.HeadRmsNormForward(kRaw, nTok, numHeads, hd, knW, cos, sin, out _);
+                float[] oo = NativeAutogradMath.MultiHeadAttentionForward(qq, kk, v, nTok, nTok, numHeads, hd, scale, mask, out _);
+                return Enumerable.Range(0, oo.Length).Sum(i => (double)oo[i] * proj[i]);
+            }
+            var (dQ, dK, dV) = NativeAutogradMath.MultiHeadAttentionBackward(q, k, v, aw, proj, nTok, nTok, numHeads, hd, scale);
+            float[] dQRaw = NativeAutogradMath.HeadRmsNormBackward(qRaw, dQ, nTok, numHeads, hd, qnW, cos, sin, qi);
+            float[] dKRaw = NativeAutogradMath.HeadRmsNormBackward(kRaw, dK, nTok, numHeads, hd, knW, cos, sin, ki);
+            CheckGrad("RopeMHA.dQRaw", qRaw, dQRaw, Eval);
+            CheckGrad("RopeMHA.dKRaw", kRaw, dKRaw, Eval);
+            CheckGrad("RopeMHA.dV", v, dV, Eval);
+            CheckGrad("RopeMHA.dQnW", qnW.Data, qnW.Grad, Eval);
+            CheckGrad("RopeMHA.dKnW", knW.Data, knW.Grad, Eval);
+        }
+
+        // 4. VaeReconstructionLossForwardBackward (L1 + MSE + Sobel + BT.601 chroma + opponent hue + RGB moments)
+        {
+            int h = 8, w = 8;
+            float[] pred = RandArr(3 * h * w, 0.4f);
+            float[] target = RandArr(3 * h * w, 0.4f);
+            NativeAutogradMath.VaeReconstructionLossForwardBackward(pred, target, h, w, 1.0f, out float[] dPred);
+            double Eval() => NativeAutogradMath.VaeReconstructionLossForwardBackward(pred, target, h, w, 1.0f, out _);
+            CheckGrad("VaeReconLoss.dPred", pred, dPred, Eval, eps: 5e-4f);
+        }
+
+        // 5. Full NativeCleanRoomVae end-to-end backward (encoder + quant + reparam + post_quant + MidAttn + decoder)
+        {
+            var vae = new NativeCleanRoomVae(latentChannels: 2, baseChannels: 4, downsampleFactor: 4, seed: 77);
+            int res = 16;
+            float[] img = RandArr(3 * res * res, 0.5f);
+            float[] fixedEps = RandArr(2 * 4 * 4, 0.5f);
+            vae.ZeroGrad();
+            vae.ForwardAndBackward(img, res, res, klScale: 0.05f, gradScale: 1.0f, rng, out _, fixedEps);
+
+            // Spot-check first encoder conv, quant_conv, post_quant_conv, and final decoder conv
+            NativeParam[] spot = [vae.Parameters[0], vae.Parameters.First(p => p.Name == "quant_conv.weight"), vae.Parameters.First(p => p.Name == "post_quant_conv.weight"), vae.Parameters[^2]];
+            foreach (var p in spot)
+            {
+                float[] savedGrad = (float[])p.Grad.Clone();
+                CheckGrad($"VAE.{p.Name}", p.Data, savedGrad, () =>
+                {
+                    vae.ZeroGrad();
+                    return vae.ForwardAndBackward(img, res, res, klScale: 0.05f, gradScale: 1.0f, rng, out _, fixedEps);
+                }, eps: 2e-3f, maxRel: 4e-2, absTol: 3e-3);
+            }
+        }
+
+        // 6. Full NativeCleanRoomTextEncoder + NativeHavenDiT end-to-end joint backward
+        {
+            var textEnc = new NativeCleanRoomTextEncoder(vocabSize: 16, hiddenDim: 16, depth: 1, numHeads: 2, maxTokens: 6, seed: 11);
+            var dit = new NativeHavenDiT(latentChannels: 2, patchSize: 2, hiddenDim: 16, depth: 1, numHeads: 2, swiGluDim: 32, textDim: 16, maxTextTokens: 6, seed: 22);
+            // Non-zero adaLN & final_layer so gradient flows cleanly through every path during finite-diff check
+            foreach (var p in dit.Parameters)
+            {
+                if (p.Name.Contains("adaLN") || p.Name.Contains("final_layer"))
+                {
+                    float[] init = RandArr(p.Data.Length, 0.25f);
+                    Buffer.BlockCopy(init, 0, p.Data, 0, init.Length * sizeof(float));
+                }
+            }
+
+            int[] ids = [2, 5, 9, 3, 0, 0];
+            bool[] msk = [true, true, true, true, false, false];
+            float[] xLat = RandArr(2 * 4 * 4, 0.5f);
+            float[] vTgt = RandArr(2 * 4 * 4, 0.5f);
+
+            double EvalJoint()
+            {
+                float[] te = textEnc.Forward(ids, msk, out _, useEma: false);
+                float[] vPred = dit.ForwardInference(xLat, 4, 4, 0.42f, te, msk, useEma: false);
+                double sum = 0.0;
+                for (int i = 0; i < vPred.Length; i++) { double df = vPred[i] - vTgt[i]; sum += df * df; }
+                return sum / vPred.Length;
+            }
+
+            foreach (var p in dit.Parameters) p.ZeroGrad();
+            foreach (var p in textEnc.Parameters) p.ZeroGrad();
+            float[] txtOut = textEnc.Forward(ids, msk, out var txtCache, useEma: false);
+            dit.ForwardAndBackward(xLat, 4, 4, 0.42f, txtOut, msk, vTgt, 1.0f, out float[] dTxt, out float[] dXLat);
+            textEnc.Backward(txtCache, dTxt);
+
+            CheckGrad("DiT.dXLatent", xLat, dXLat, EvalJoint, eps: 1e-3f, maxRel: 3e-2, absTol: 2e-3);
+            NativeParam[] ditSpot =
+            [
+                dit.Parameters.First(p => p.Name == "patch_embed.weight"),
+                dit.Parameters.First(p => p.Name == "t_embedder.mlp.0.weight"),
+                dit.Parameters.First(p => p.Name == "blocks.0.self_attn.q_proj.weight"),
+                dit.Parameters.First(p => p.Name == "blocks.0.cross_attn.k_proj.weight"),
+                dit.Parameters.First(p => p.Name == "blocks.0.ffn.w_gate.weight"),
+                dit.Parameters.First(p => p.Name == "blocks.0.adaLN_modulation.1.weight"),
+                dit.Parameters.First(p => p.Name == "final_layer.linear.weight")
+            ];
+            foreach (var p in ditSpot)
+            {
+                float[] g = (float[])p.Grad.Clone();
+                CheckGrad($"DiT.{p.Name}", p.Data, g, EvalJoint, eps: 1e-3f, maxRel: 3e-2, absTol: 2e-3);
+            }
+            NativeParam[] txtSpot =
+            [
+                textEnc.Parameters.First(p => p.Name == "token_emb.weight"),
+                textEnc.Parameters.First(p => p.Name == "encoder.layers.0.self_attn.in_proj_weight"),
+                textEnc.Parameters.First(p => p.Name == "final_norm.weight")
+            ];
+            foreach (var p in txtSpot)
+            {
+                float[] g = (float[])p.Grad.Clone();
+                CheckGrad($"TextEnc.{p.Name}", p.Data, g, EvalJoint, eps: 1e-3f, maxRel: 3e-2, absTol: 2e-3);
+            }
+        }
+    }
+
+    private static async Task TestNativeImageDecoderAndWd14Async(string root)
+    {
+        // 1. Pure managed PNG encode -> decode exact pixel round-trip
+        byte[] rgb = new byte[24 * 16 * 3];
+        for (int y = 0; y < 16; y++)
+            for (int x = 0; x < 24; x++)
+            {
+                int o = (y * 24 + x) * 3;
+                rgb[o] = (byte)(x * 10);
+                rgb[o + 1] = (byte)(y * 15);
+                rgb[o + 2] = 200;
+            }
+        string pngPath = Path.Combine(root, "dec_roundtrip.png");
+        NativePngWriter.WriteRgbPng(pngPath, 24, 16, rgb);
+        var dec = NativeImageDecoder.DecodeFile(pngPath);
+        Assert(dec.Width == 24 && dec.Height == 16 && dec.Rgb.SequenceEqual(rgb), "Managed PNG decode mismatch");
+
+        // 2. SmartTransformToTrainingTensor + caption flip swap
+        var (chw, _) = NativeImageDecoder.SmartTransformToTrainingTensor(dec, 32, new Random(7), smartAug: true);
+        Assert(chw.Length == 3 * 32 * 32 && chw.All(v => v >= -1.01f && v <= 1.01f), "SmartTransform tensor shape/range invalid");
+        string flippedCap = NativeAutogradMath.AugmentCaption("crimson circle on the left, cobalt square on the right", flipped: true, new Random(7), smartAug: false);
+        Assert(flippedCap.Contains("on the right") && flippedCap.Contains("on the left"), $"Flip swap failed: {flippedCap}");
+
+        // 3. WD14 NHWC BGR square-pad preprocessing
+        float[] bgr = NativeImageDecoder.PreprocessForWd14(dec, 64);
+        Assert(bgr.Length == 64 * 64 * 3 && bgr[0] == 255f && bgr[1] == 255f && bgr[2] == 255f, "WD14 white padding mismatch");
+
+        // 4. Live Zero-Python Native C# ONNX Runtime WD14 v3 test (if onnxruntime + model already cached locally)
+        string? ortLib = NativeOnnxWd14.TryFindExistingOrtLibrary();
+        if (!string.IsNullOrWhiteSpace(ortLib))
+        {
+            string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            string snapRoot = Path.Combine(home, ".cache", "huggingface", "hub", "models--SmilingWolf--wd-swinv2-tagger-v3", "snapshots");
+            if (Directory.Exists(snapRoot))
+            {
+                // Generate a synthetic procedural 256x256 calibration sphere PNG (100% synthetic!)
+                var (calChw, _) = NativeAutogradMath.GenerateCalibrationSample(256, new Random(99), forDit: false);
+                string synthPng = NativeAutogradMath.SaveSampleGridPng([calChw], null, 256, 256, Path.Combine(root, "wd14_synth_sphere.png"));
+                var prev = await Wd14OnnxTagger.TestSingleImageAsync(synthPng, new Wd14TaggerOptions { GeneralThreshold = 0.15, IncludeRating = true });
+                Assert(prev.ResolvedModel.Contains("Native C# ORT", StringComparison.OrdinalIgnoreCase),
+                    $"Expected Zero-Python Native C# ORT execution, got: {prev.ResolvedModel}");
+                Assert(!string.IsNullOrWhiteSpace(prev.RawOutput) && prev.ElapsedMs > 0,
+                    $"Expected live WD14 native inference scores, got empty output ({prev.ElapsedMs} ms)");
+                Console.WriteLine($"    [Live Native C# WD14 ORT] {prev.ResolvedModel} | {prev.ElapsedMs} ms | caption: '{prev.CleanedCaption}'");
+            }
+        }
+    }
+
+    private static async Task TestNativeScratchTrainerEndToEndAsync(string root)
+    {
+        string projDir = Path.Combine(root, "zero_python_e2e_proj");
+        string rawDir = Path.Combine(root, "zero_python_raw");
+        string shardsDir = Path.Combine(projDir, "shards");
+        Directory.CreateDirectory(rawDir);
+
+        // 1. Create 8 synthetic calibration PNGs + .txt captions and shard them into POSIX .tar
+        var rng = new Random(1234);
+        for (int i = 0; i < 8; i++)
+        {
+            var (chw, cap) = NativeAutogradMath.GenerateCalibrationSample(64, rng, forDit: i >= 4);
+            string imgPath = Path.Combine(rawDir, $"sample_{i:D2}.png");
+            NativeAutogradMath.SaveSampleGridPng([chw], null, 64, 64, imgPath);
+            File.WriteAllText(Path.ChangeExtension(imgPath, ".txt"), cap);
+        }
+
+        var shardSummary = await DatasetFoundry.CurateAndShardAsync(new DatasetFoundryOptions
+        {
+            InputDirectory = rawDir,
+            OutputShardsDirectory = shardsDir,
+            TargetResolution = 32,
+            MinShortSide = 32,
+            SamplesPerShard = 4
+        });
+        Assert(shardSummary.KeptSamples == 8 && shardSummary.Shards.Count == 2, "Expected 8 synthetic samples packed into 2 shards");
+
+        // 2. Initialize tiny Clean-Room project (32px, VAE bc=8 ds=4, DiT D=32 L=2 H=4, Text D=32 L=1 H=4)
+        var profile = DitBlueprint.CreatePreset(DitPreset.Micro, FoundryMode.CleanRoomScratch, ComputeTarget.LocalGpuOrCpu, "zero_py_demo") with
+        {
+            ProjectDir = projDir,
+            RawImagesDir = rawDir,
+            VaeBaseChannels = 8,
+            VaeDownsampleFactor = 4,
+            VaeLatentChannels = 4,
+            VaeTrainSteps = 6,
+            VaeLearningRate = 1e-3,
+            CleanRoomVocabSize = 256,
+            CleanRoomTextDim = 32,
+            CleanRoomTextDepth = 1,
+            CleanRoomTextHeads = 4,
+            HiddenDim = 32,
+            Depth = 2,
+            NumHeads = 4,
+            PatchSize = 2,
+            MaxTextTokens = 16,
+            ValidationEverySteps = 3,
+            CheckpointEverySteps = 2,
+            Stages =
+            [
+                new ProgressiveStageSpec
+                {
+                    Name = "stage1_32_micro",
+                    Resolution = 32,
+                    Steps = 4,
+                    MicroBatchSize = 2,
+                    GradAccum = 1,
+                    LearningRate = 1e-3
+                }
+            ]
+        };
+        ScratchDitEmitter.Emit(profile, projDir);
+
+        // 3. Phase 1 VAE Graceful Stop at step 2 -> Resume to step 6 (100% Native C#, ZERO Python!)
+        var vaeEvents = new List<TrainingTelemetryEvent>();
+        var vaeTel = new Progress<TrainingTelemetryEvent>(ev =>
+        {
+            lock (vaeEvents) vaeEvents.Add(ev);
+            if (ev.EventType == "step" && ev.Step == 2)
+                FoundryRuntime.RequestGracefulStop(projDir);
+        });
+        int rcStop = await FoundryRuntime.RunTrainingAsync(new TrainingRunOptions
+        {
+            ProjectDirectory = projDir,
+            Phase = "vae",
+            Engine = TrainingEnginePreference.NativeCSharp,
+            MaxStepsOverride = 6,
+            BatchSizeOverride = 2
+        }, null, vaeTel);
+        Assert(rcStop == 0, $"Expected rc=0 on graceful stop, got {rcStop}");
+        Assert(File.Exists(Path.Combine(projDir, "out", "zero_py_demo_vae_latest.safetensors")), "Missing VAE latest checkpoint after graceful stop");
+        Assert(File.Exists(Path.Combine(projDir, "out", "checkpoints", "zero_py_demo_vae_latest_opt.bin")), "Missing VAE native optimizer state");
+
+        // Resume to completion (step 3 -> 6)
+        var vaeResumeEvents = new List<TrainingTelemetryEvent>();
+        int rcVae = await FoundryRuntime.RunTrainingAsync(new TrainingRunOptions
+        {
+            ProjectDirectory = projDir,
+            Phase = "vae",
+            Engine = TrainingEnginePreference.NativeCSharp,
+            MaxStepsOverride = 6,
+            BatchSizeOverride = 2
+        }, null, new Progress<TrainingTelemetryEvent>(ev => { lock (vaeResumeEvents) vaeResumeEvents.Add(ev); }));
+        Assert(rcVae == 0, $"Native C# VAE resume failed with rc={rcVae}");
+        string vaeFinal = Path.Combine(projDir, "out", "zero_py_demo_vae.safetensors");
+        Assert(File.Exists(vaeFinal), "Missing completed Native C# VAE checkpoint");
+        Assert(File.Exists(Path.Combine(projDir, "out", "samples", "vae_step_000006.png")), "Missing VAE step 6 validation sample grid");
+
+        var hist = FoundryRuntime.LoadMetricsHistory(projDir, "vae", 0);
+        Assert(hist.Count >= 6 && hist[^1].Color is { ColorAccuracyPct: >= 0 }, $"Expected >=6 persisted VAE metrics with color telemetry, got {hist.Count}");
+        Assert(hist[^1].Loss < hist[0].Loss, $"Expected Native C# VAE loss to decrease (step1={hist[0].Loss:0.0000}, step6={hist[^1].Loss:0.0000})");
+
+        // 4. Phase 2 DiT + Joint CleanRoomTextEncoder (100% Native C#, ZERO Python!)
+        int rcDit = await FoundryRuntime.RunTrainingAsync(new TrainingRunOptions
+        {
+            ProjectDirectory = projDir,
+            Phase = "dit",
+            Stage = 1,
+            Engine = TrainingEnginePreference.NativeCSharp,
+            MaxStepsOverride = 4,
+            BatchSizeOverride = 2
+        });
+        Assert(rcDit == 0, $"Native C# DiT training failed with rc={rcDit}");
+        Assert(File.Exists(Path.Combine(projDir, "out", "zero_py_demo_stage1_ema.safetensors")), "Missing Native C# DiT EMA checkpoint");
+        Assert(File.Exists(Path.Combine(projDir, "out", "zero_py_demo_stage1_text_ema.safetensors")), "Missing Native C# TextEncoder EMA checkpoint");
+        Assert(File.Exists(Path.Combine(projDir, "out", "tokenizer.json")), "Missing tokenizer.json");
+
+        // 5. Generate brand-new PNG directly from Native C#-trained weights (ZERO Python!)
+        string genPng = await FoundryRuntime.RunGenerateAsync(new GenerateImageOptions
+        {
+            ProjectDirectory = projDir,
+            Prompt = "crimson red circle on cobalt blue background",
+            Steps = 4,
+            CfgScale = 3.0,
+            Resolution = 32,
+            Seed = 77
+        });
+        var genProbe = DatasetFoundry.ProbeImageFile(genPng);
+        Assert(genProbe.IsStaticImage && genProbe.Format == FoundryMediaFormat.Png && genProbe.Width == 32 && genProbe.Height == 32,
+            $"Native generation from Native C#-trained model produced invalid PNG: {genProbe.ErrorReason}");
+
+        // 6. Package into portable single-file HavenBundle + GGUF Q8_0 and generate directly from HavenBundle!
+        string bundleSt = Path.Combine(projDir, "out", "zero_py_demo_bundle.safetensors");
+        string bundleGguf = Path.Combine(projDir, "out", "zero_py_demo-q8_0.gguf");
+        var pkg = ModelPackager.PackageProject(new ModelPackageOptions
+        {
+            ProjectDirectory = projDir,
+            OutputSafeTensorsPath = bundleSt,
+            OutputGgufPath = bundleGguf,
+            GgufQuant = GgufQuantType.Q8_0
+        });
+        Assert(pkg.IncludedDit && pkg.IncludedVae && pkg.IncludedTextEncoder && pkg.EmbeddedTokenizer && File.Exists(bundleGguf),
+            "Failed to package Native C#-trained project into HavenBundle + GGUF");
+
+        string genFromBundle = await FoundryRuntime.RunGenerateAsync(new GenerateImageOptions
+        {
+            ProjectDirectory = bundleSt,
+            Prompt = "vibrant rainbow spectrum gradient",
+            Steps = 3,
+            CfgScale = 2.5,
+            Resolution = 32,
+            Seed = 88
+        });
+        var bundleProbe = DatasetFoundry.ProbeImageFile(genFromBundle);
+        Assert(bundleProbe.IsStaticImage && bundleProbe.Width == 32 && bundleProbe.Height == 32,
+            "Failed to generate image from packaged HavenBundle");
     }
 
     private static void WriteSyntheticSafeTensors(

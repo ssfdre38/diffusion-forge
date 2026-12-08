@@ -902,7 +902,7 @@
                                                     <TextBlock Text="ZERO PRETRAINED" FontSize="8.5" FontWeight="Bold" Foreground="#34D399"/>
                                                 </Border>
                                             </WrapPanel>
-                                            <TextBlock Text="Trains your own KL-VAE + Text Transformer + Rectified Flow DiT via a single thin train_kernel.py. Tokenizer &amp; Image Generation run 100% natively in C#."
+                                            <TextBlock Text="100% Zero-Python Native C# SIMD training, WD14 ONNX tagging, tokenizer &amp; image generation (optional PyTorch CUDA/TPU kernel)."
                                                        FontSize="10.5" Foreground="#94A3B8" TextWrapping="Wrap" Margin="0,3,0,0"/>
                                         </StackPanel>
                                     </RadioButton>
@@ -1209,6 +1209,13 @@
                                         <ComboBoxItem Content="Phase 2 Only: Train DiT Stage 2 (Hi-Res)"/>
                                         <ComboBoxItem Content="Phase 2 Only: Train DiT Stage 3 (Ultra)"/>
                                         <ComboBoxItem Content="Hybrid: Pre-Cache Open Latents"/>
+                                    </ComboBox>
+                                    <TextBlock Text="Engine:" VerticalAlignment="Center" Foreground="#94A3B8" Margin="0,0,6,0"/>
+                                    <ComboBox x:Name="TrainEngineBox" Width="210" SelectedIndex="0" Margin="0,0,10,0"
+                                              ToolTip="Auto uses 100% Zero-Python Native C# AVX2/FMA SIMD on CPU and PyTorch Kernel on NVIDIA CUDA / Cloud TPU">
+                                        <ComboBoxItem Content="Auto (Native C# CPU / CUDA)"/>
+                                        <ComboBoxItem Content="Native C# SIMD (Zero Python)"/>
+                                        <ComboBoxItem Content="PyTorch Kernel (CUDA/TPU/CPU)"/>
                                     </ComboBox>
                                     <TextBlock Text="Steps (0=preset):" VerticalAlignment="Center" Foreground="#94A3B8" Margin="0,0,6,0"/>
                                     <TextBox x:Name="TrainStepsOverrideBox" Width="70" Text="0" Margin="0,0,10,0"/>

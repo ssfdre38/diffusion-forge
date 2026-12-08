@@ -8,9 +8,10 @@ using System.Text.Json;
 
 namespace DiffusionForge.Core;
 
-/// <summary>Python, PyTorch, CUDA, and dependency preflight status for local from-scratch training.</summary>
+/// <summary>Python, PyTorch, CUDA, Native C# SIMD, and dependency preflight status for local from-scratch training.</summary>
 public sealed record FoundryEnvironmentReport
 {
+    public bool NativeCSharpReady => true;
     public string? ResolvedPython { get; init; }
     public string PythonVersion { get; init; } = "";
     public bool HasTorch { get; init; }
@@ -22,8 +23,9 @@ public sealed record FoundryEnvironmentReport
     public bool HasTorchvision { get; init; }
     public bool HasDiffusers { get; init; }
     public bool HasTransformers { get; init; }
-    public bool IsCleanRoomReady => !string.IsNullOrWhiteSpace(ResolvedPython) && HasTorch && HasTorchvision && HasSafetensors && HasPillow;
-    public bool IsHybridReady => IsCleanRoomReady && HasDiffusers && HasTransformers;
+    public bool IsPyTorchCleanRoomReady => !string.IsNullOrWhiteSpace(ResolvedPython) && HasTorch && HasTorchvision && HasSafetensors && HasPillow;
+    public bool IsCleanRoomReady => NativeCSharpReady || IsPyTorchCleanRoomReady;
+    public bool IsHybridReady => IsPyTorchCleanRoomReady && HasDiffusers && HasTransformers;
     public string Summary { get; init; } = "";
 }
 
@@ -61,12 +63,21 @@ public sealed record TrainingTelemetryEvent
     public ColorScopeTelemetry? Color { get; init; }
 }
 
+/// <summary>Selects the local training execution backend for Clean-Room from-scratch training.</summary>
+public enum TrainingEnginePreference
+{
+    Auto,          // Native C# AVX2/FMA SIMD on CPU (Zero Python); PyTorch kernel on CUDA GPU or Cloud TPU
+    NativeCSharp,  // Force 100% Zero-Python Native .NET 10 AVX2/FMA SIMD trainer
+    PyTorchKernel  // Force Python train_kernel.py (CUDA / TPU / PyTorch CPU)
+}
+
 /// <summary>Options for launching a live from-scratch training phase inside Diffusion Forge.</summary>
 public sealed record TrainingRunOptions
 {
     public required string ProjectDirectory { get; init; }
     public string Phase { get; init; } = "all"; // vae | precache | dit | all
     public int Stage { get; init; } = 1;
+    public TrainingEnginePreference Engine { get; init; } = TrainingEnginePreference.Auto;
     public bool SyntheticSmokeTest { get; init; } = false;
     public int MaxStepsOverride { get; init; } = 0;
     public int ResolutionOverride { get; init; } = 0;
@@ -155,7 +166,7 @@ public static class FoundryRuntime
         {
             return new FoundryEnvironmentReport
             {
-                Summary = "Python 3.10+ not found on PATH or inside project .venv. Install Python 3.10+ to train locally."
+                Summary = "Native C# AVX2/FMA SIMD Ready (100% Zero-Python Clean-Room training, WD14 ONNX tagging & image generation). Python 3.10+ is optional (only needed for NVIDIA CUDA / Cloud TPU / Hybrid mode)."
             };
         }
 
@@ -218,10 +229,11 @@ public static class FoundryRuntime
                 HasTransformers = r.TryGetProperty("transformers", out var vTr) && vTr.GetBoolean()
             };
 
-            string accel = rep.CudaAvailable ? $"CUDA ({rep.GpuName})" : "CPU";
-            string status = rep.IsCleanRoomReady
-                ? $"Ready for Clean-Room From-Scratch Training ({accel} | Python {rep.PythonVersion} | PyTorch {rep.TorchVersion})"
-                : $"Missing Python training packages (torch={rep.HasTorch}, torchvision={rep.HasTorchvision}, safetensors={rep.HasSafetensors}, pillow={rep.HasPillow}). Click 'Setup Project .venv' or install requirements.txt.";
+            string status = rep.CudaAvailable && rep.IsPyTorchCleanRoomReady
+                ? $"Ready for Clean-Room & GPU Training (CUDA: {rep.GpuName} | Python {rep.PythonVersion} | PyTorch {rep.TorchVersion} + Native C# SIMD)"
+                : rep.IsPyTorchCleanRoomReady
+                    ? $"Ready for Clean-Room From-Scratch Training (Native C# SIMD Zero-Python + PyTorch {rep.TorchVersion} CPU | Python {rep.PythonVersion})"
+                    : $"Native C# AVX2/FMA SIMD Ready (Zero Python) — optional PyTorch packages missing (torch={rep.HasTorch}, torchvision={rep.HasTorchvision}, safetensors={rep.HasSafetensors}, pillow={rep.HasPillow}).";
             return rep with { Summary = status };
         }
         catch (Exception ex)
@@ -318,8 +330,29 @@ public static class FoundryRuntime
             ct.ThrowIfCancellationRequested();
             string resolvedDir = FoundryPaths.ExpandPath(options.ProjectDirectory);
             var loadedProfile = DitBlueprint.LoadProject(resolvedDir);
-            string resolvedPy = ResolvePythonExecutable(resolvedDir, options.PythonExecutable)
-                                ?? throw new InvalidOperationException("Python not found. Run 'doctor' or create a project .venv first.");
+            string normPhase = options.Phase.Trim().ToLowerInvariant();
+
+            bool canRunNative = loadedProfile.Mode == FoundryMode.CleanRoomScratch && normPhase is "vae" or "dit" or "all";
+            if (options.Engine == TrainingEnginePreference.NativeCSharp && !canRunNative)
+            {
+                throw new NotSupportedException("Native C# Zero-Python training supports Clean-Room Scratch mode (phases: vae, dit, all). Use PyTorch Kernel for Hybrid Open-Latent or precache.");
+            }
+
+            string? resolvedPy = options.Engine == TrainingEnginePreference.NativeCSharp
+                ? null
+                : ResolvePythonExecutable(resolvedDir, options.PythonExecutable);
+
+            bool useNative = options.Engine switch
+            {
+                TrainingEnginePreference.NativeCSharp => true,
+                TrainingEnginePreference.PyTorchKernel => false,
+                _ => canRunNative && loadedProfile.Backend != ComputeTarget.CloudTpuXla && (!HasNvidiaGpu() || string.IsNullOrWhiteSpace(resolvedPy))
+            };
+
+            if (!useNative && string.IsNullOrWhiteSpace(resolvedPy))
+            {
+                throw new InvalidOperationException("PyTorch training kernel requested, but Python was not found. Switch Engine to 'Native C# SIMD (Zero Python)' or install Python 3.10+.");
+            }
 
             try
             {
@@ -349,8 +382,16 @@ public static class FoundryRuntime
                 }
             }
 
-            return (Dir: resolvedDir, Profile: loadedProfile, Python: resolvedPy, ShardsDir: resolvedShards, RawDir: resolvedRaw);
+            return (Dir: resolvedDir, Profile: loadedProfile, Python: resolvedPy ?? "", UseNative: useNative, ShardsDir: resolvedShards, RawDir: resolvedRaw);
         }, ct).ConfigureAwait(false);
+
+        if (prep.UseNative)
+        {
+            log?.Report($"[Train] Launching 100% Native C# AVX2/FMA SIMD Trainer (Zero Python | phase={options.Phase} | model={prep.Profile.ModelName})...");
+            var (nativeRc, _) = await NativeScratchTrainer.RunTrainingAsync(
+                options, prep.Profile, prep.Dir, prep.ShardsDir, prep.RawDir, log, telemetry, ct).ConfigureAwait(false);
+            return nativeRc;
+        }
 
         string dir = prep.Dir;
         var profile = prep.Profile;

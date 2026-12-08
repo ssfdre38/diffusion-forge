@@ -372,8 +372,8 @@ public static class DatasetFoundry
         double ratio = (double)width / Math.Max(1, height);
         int bw = (int)Math.Round(Math.Sqrt(targetArea * ratio) / step) * step;
         int bh = (int)Math.Round(Math.Sqrt(targetArea / ratio) / step) * step;
-        int minDim = Math.Max(step * 2, targetRes / 2);
-        int maxDim = targetRes * 2;
+        int maxDim = Math.Max(step, targetRes * 2);
+        int minDim = Math.Min(maxDim, Math.Max(step * 2, targetRes / 2));
         bw = Math.Clamp(bw, minDim, maxDim);
         bh = Math.Clamp(bh, minDim, maxDim);
         return $"{bw}x{bh}";

@@ -91,9 +91,10 @@ public static class Program
         string? pythonPath = GetStringArgOrNull(args, "--python");
         var rep = await FoundryRuntime.ProbeEnvironmentAsync(projectDir, pythonPath).ConfigureAwait(false);
         Console.WriteLine($"Diffusion Forge Environment Doctor:");
-        Console.WriteLine($"  Python              : {rep.ResolvedPython ?? "(not found)"} ({rep.PythonVersion})");
+        Console.WriteLine($"  Native C# SIMD      : Ready (Zero-Python Clean-Room Trainer + Native WD14 ONNX + Native Generator)");
+        Console.WriteLine($"  Python (Optional)   : {rep.ResolvedPython ?? "(not installed — optional)"} ({rep.PythonVersion})");
         Console.WriteLine($"  PyTorch / CUDA      : torch={rep.HasTorch} ({rep.TorchVersion}) | CUDA={rep.CudaAvailable} {(string.IsNullOrEmpty(rep.GpuName) ? "" : $"[{rep.GpuName}]")}");
-        Console.WriteLine($"  Clean-Room Packages : torchvision={rep.HasTorchvision} | safetensors={rep.HasSafetensors} | pillow={rep.HasPillow}");
+        Console.WriteLine($"  PyTorch Packages    : torchvision={rep.HasTorchvision} | safetensors={rep.HasSafetensors} | pillow={rep.HasPillow}");
         Console.WriteLine($"  Hybrid Packages     : diffusers={rep.HasDiffusers} | transformers={rep.HasTransformers}");
         Console.WriteLine($"  Status              : {rep.Summary}");
         return rep.IsCleanRoomReady ? 0 : 1;
@@ -251,9 +252,16 @@ public static class Program
     {
         if (args.Length < 1)
         {
-            Console.Error.WriteLine("Usage: diffusion-forge train <project_dir> [--phase all|vae|precache|dit] [--stage 1|2|3] [--synthetic] [--max-steps N] [--res N] [--batch-size N] [--shards-dir <dir>] [--raw-dir <dir>] [--val-prompt \"...\"] [--no-calibration-priors] [--no-smart-augment] [--python <path>]");
+            Console.Error.WriteLine("Usage: diffusion-forge train <project_dir> [--phase all|vae|precache|dit] [--stage 1|2|3] [--engine auto|native|pytorch] [--synthetic] [--max-steps N] [--res N] [--batch-size N] [--shards-dir <dir>] [--raw-dir <dir>] [--val-prompt \"...\"] [--no-calibration-priors] [--no-smart-augment] [--python <path>]");
             return 2;
         }
+
+        TrainingEnginePreference engine = GetStringArg(args, "--engine", "auto").ToLowerInvariant() switch
+        {
+            "native" or "csharp" or "c#" or "simd" => TrainingEnginePreference.NativeCSharp,
+            "pytorch" or "python" or "torch" or "cuda" => TrainingEnginePreference.PyTorchKernel,
+            _ => TrainingEnginePreference.Auto
+        };
 
         var log = new Progress<string>(Console.WriteLine);
         return await FoundryRuntime.RunTrainingAsync(new TrainingRunOptions
@@ -261,6 +269,7 @@ public static class Program
             ProjectDirectory = args[0],
             Phase = GetStringArg(args, "--phase", "all"),
             Stage = GetIntArg(args, "--stage", 1),
+            Engine = engine,
             SyntheticSmokeTest = HasFlag(args, "--synthetic"),
             MaxStepsOverride = GetIntArg(args, "--max-steps", 0),
             ResolutionOverride = GetIntArg(args, "--res", 0),

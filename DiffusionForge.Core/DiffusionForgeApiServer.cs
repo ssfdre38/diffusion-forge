@@ -732,11 +732,19 @@ public sealed class DiffusionForgeApiServer : IAsyncDisposable
         string? shardsDir = GetJsonStringOrNull(r, "shards_dir") is string sd ? ResolvePathInsideRoot(sd) : null;
         string? rawDir = GetJsonStringOrNull(r, "raw_dir") is string rd ? ResolvePathInsideRoot(rd) : null;
 
+        TrainingEnginePreference engine = GetJsonString(r, "engine", "auto").ToLowerInvariant() switch
+        {
+            "native" or "csharp" or "c#" or "simd" => TrainingEnginePreference.NativeCSharp,
+            "pytorch" or "python" or "torch" or "cuda" => TrainingEnginePreference.PyTorchKernel,
+            _ => TrainingEnginePreference.Auto
+        };
+
         var opts = new TrainingRunOptions
         {
             ProjectDirectory = projDir,
             Phase = GetJsonString(r, "phase", "all"),
             Stage = GetJsonInt(r, "stage", 1),
+            Engine = engine,
             SyntheticSmokeTest = GetJsonBool(r, "synthetic", false),
             MaxStepsOverride = GetJsonInt(r, "max_steps", 0),
             ResolutionOverride = GetJsonInt(r, "resolution", 0),

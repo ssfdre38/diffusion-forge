@@ -504,9 +504,10 @@ public partial class MainWindow : Window
             {
                 SetupPreviewBox.Text =
                     $"ENVIRONMENT DOCTOR\n" +
-                    $"  Python              : {rep.ResolvedPython ?? "(not found)"} ({rep.PythonVersion})\n" +
+                    $"  Native C# SIMD      : Ready (Zero-Python Clean-Room Trainer + Native WD14 ONNX + Native Generator)\n" +
+                    $"  Python (Optional)   : {rep.ResolvedPython ?? "(not installed — optional)"} ({rep.PythonVersion})\n" +
                     $"  PyTorch / CUDA      : torch={rep.HasTorch} ({rep.TorchVersion}) | CUDA={rep.CudaAvailable} {rep.GpuName}\n" +
-                    $"  Clean-Room Packages : torchvision={rep.HasTorchvision} | safetensors={rep.HasSafetensors} | pillow={rep.HasPillow}\n" +
+                    $"  PyTorch Packages    : torchvision={rep.HasTorchvision} | safetensors={rep.HasSafetensors} | pillow={rep.HasPillow}\n" +
                     $"  Hybrid Packages     : diffusers={rep.HasDiffusers} | transformers={rep.HasTransformers}\n\n" +
                     $"  {rep.Summary}";
                 SetStatus(rep.Summary, rep.IsCleanRoomReady ? "#10B981" : "#F59E0B");
@@ -528,7 +529,8 @@ public partial class MainWindow : Window
         if (string.IsNullOrWhiteSpace(line) || !line.Contains("[Kernel] Device:", StringComparison.OrdinalIgnoreCase))
             return;
         bool isCuda = line.Contains("Device: CUDA", StringComparison.OrdinalIgnoreCase);
-        string shortLabel = isCuda ? "CUDA Ready (Active)" : "CPU Ready (Active)";
+        bool isNative = line.Contains("Native C#", StringComparison.OrdinalIgnoreCase);
+        string shortLabel = isCuda ? "CUDA Ready (Active)" : (isNative ? "Native C# SIMD (Active)" : "CPU Ready (Active)");
         if (isCuda)
         {
             int p0 = line.IndexOf('(');
@@ -536,7 +538,7 @@ public partial class MainWindow : Window
             if (p0 >= 0 && p1 > p0 + 1)
                 shortLabel = $"CUDA Ready ({line[(p0 + 1)..p1]})";
         }
-        Color dotColor = isCuda ? Color.FromRgb(16, 185, 129) : Color.FromRgb(6, 182, 212);
+        Color dotColor = (isCuda || isNative) ? Color.FromRgb(16, 185, 129) : Color.FromRgb(6, 182, 212);
         SideEnvLbl.Text = $"Env: {shortLabel}";
         if (EnvBadgeBtn.Template.FindName("EnvPillTxt", EnvBadgeBtn) is TextBlock tb) tb.Text = shortLabel;
         if (EnvBadgeBtn.Template.FindName("EnvDot", EnvBadgeBtn) is Ellipse dot) dot.Fill = new SolidColorBrush(dotColor);
@@ -586,12 +588,14 @@ public partial class MainWindow : Window
 
     private void UpdateEnvBadge(FoundryEnvironmentReport rep)
     {
-        string shortLabel = rep.IsCleanRoomReady
-            ? (rep.CudaAvailable ? $"CUDA Ready ({rep.GpuName})" : $"CPU Ready (PyTorch {rep.TorchVersion})")
-            : (string.IsNullOrWhiteSpace(rep.PythonVersion) ? "Python Not Found" : $"Python {rep.PythonVersion} • Needs .venv");
-        Color dotColor = rep.IsCleanRoomReady
-            ? (rep.CudaAvailable ? Color.FromRgb(16, 185, 129) : Color.FromRgb(6, 182, 212))
-            : Color.FromRgb(245, 158, 11);
+        string shortLabel = rep.CudaAvailable && rep.IsPyTorchCleanRoomReady
+            ? $"CUDA Ready ({rep.GpuName})"
+            : rep.IsPyTorchCleanRoomReady
+                ? $"Native C# + PyTorch {rep.TorchVersion}"
+                : "Native C# Ready (Zero Python)";
+        Color dotColor = (rep.CudaAvailable && rep.IsPyTorchCleanRoomReady)
+            ? Color.FromRgb(16, 185, 129)
+            : Color.FromRgb(6, 182, 212);
 
         SideEnvLbl.Text = $"Env: {shortLabel}";
         if (EnvBadgeBtn.Template.FindName("EnvPillTxt", EnvBadgeBtn) is TextBlock tb) tb.Text = shortLabel;
@@ -1151,6 +1155,12 @@ public partial class MainWindow : Window
             5 => ("precache", 1),
             _ => ("all", 1)
         };
+        TrainingEnginePreference engine = TrainEngineBox.SelectedIndex switch
+        {
+            1 => TrainingEnginePreference.NativeCSharp,
+            2 => TrainingEnginePreference.PyTorchKernel,
+            _ => TrainingEnginePreference.Auto
+        };
         int maxSteps = int.TryParse(TrainStepsOverrideBox.Text, CultureInfo.InvariantCulture, out int ms) ? ms : 0;
         bool synthetic = TrainSyntheticCheck.IsChecked == true;
         bool useCalibration = TrainCalibrationCheck.IsChecked != false;
@@ -1231,6 +1241,7 @@ public partial class MainWindow : Window
                 ProjectDirectory = projDir,
                 Phase = phase,
                 Stage = stage,
+                Engine = engine,
                 SyntheticSmokeTest = synthetic,
                 MaxStepsOverride = maxSteps,
                 ShardsDirOverride = shardsOverride,

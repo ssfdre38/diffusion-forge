@@ -146,15 +146,28 @@ public static class Wd14OnnxTagger
         return (ownVenv, false);
     }
 
-    /// <summary>Fast, non-spawning check of whether an isolated WD14 ONNX environment is ready locally.</summary>
+    /// <summary>Fast, non-spawning check of whether native C# ONNX Runtime or isolated venv is ready locally.</summary>
     public static Wd14EnvironmentStatus GetEnvironmentStatus()
     {
+        string? nativeOrt = NativeOnnxWd14.TryFindExistingOrtLibrary();
+        if (!string.IsNullOrWhiteSpace(nativeOrt))
+        {
+            return new Wd14EnvironmentStatus
+            {
+                IsVenvPresent = true,
+                ReusingLoraForgeVenv = false,
+                VenvDirectory = Path.GetDirectoryName(nativeOrt) ?? NativeOnnxWd14.GetNativeOrtDirectory(),
+                PythonPath = "(Native C# ONNX Runtime — Zero Python)",
+                Summary = "WD14 ONNX ready (Native C# — Zero Python)"
+            };
+        }
+
         var (venvDir, reusing) = ResolvePreferredVenvDirectory();
         string py = GetVenvPythonPath(venvDir);
         bool exists = File.Exists(py);
         string summary = exists
             ? (reusing ? "WD14 ONNX ready (shared venv)" : "WD14 ONNX ready")
-            : "WD14 ONNX (auto-installs on first run)";
+            : "WD14 ONNX Native C# (auto-downloads ~12 MB ORT on first run)";
 
         return new Wd14EnvironmentStatus
         {
@@ -274,9 +287,39 @@ public static class Wd14OnnxTagger
             throw new FileNotFoundException($"Image file not found: {fullPath}");
         }
 
+        string repoId = ResolveModelId(options.ModelId);
+
+        // Primary path: 100% Native Zero-Python C# ONNX Runtime (fast C API P/Invoke, zero venv!)
+        try
+        {
+            status?.Report($"[WD14 Native C#] Running {repoId} on {Path.GetFileName(fullPath)} (Zero Python)...");
+            using var session = await NativeOnnxWd14.OpenSessionAsync(repoId, status, ct).ConfigureAwait(false);
+            var res = await Task.Run(() => session.PredictImage(fullPath, options), ct).ConfigureAwait(false);
+            var rawSb = new StringBuilder();
+            if (!string.IsNullOrWhiteSpace(res.Rating)) rawSb.AppendLine($"Rating    : {res.Rating}");
+            if (res.Characters.Count > 0)
+                rawSb.AppendLine($"Character : {string.Join(", ", res.Characters.Take(8).Select(c => $"{c.Tag} ({c.Score:0.00})"))}");
+            if (res.GeneralTags.Count > 0)
+                rawSb.AppendLine($"Top Tags  : {string.Join(", ", res.GeneralTags.Take(12).Select(t => $"{t.Tag} ({t.Score:0.00})"))}");
+
+            return new VisionCaptionPreview
+            {
+                ImagePath = fullPath,
+                ResolvedModel = $"WD14 {repoId} [{res.ProviderLabel}]",
+                RawOutput = rawSb.ToString().TrimEnd(),
+                CleanedCaption = res.Caption,
+                WasRefusal = false,
+                ElapsedMs = res.ElapsedMs
+            };
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception nativeEx)
+        {
+            status?.Report($"[WD14] Native C# ORT unavailable ({Truncate(nativeEx.Message, 140)}) — falling back to Python worker...");
+        }
+
         string pythonExe = await EnsureEnvironmentAsync(status, ct).ConfigureAwait(false);
         string workerPath = GetWorkerScriptPath();
-        string repoId = ResolveModelId(options.ModelId);
 
         status?.Report($"[WD14] Running ONNX ({repoId}) on {Path.GetFileName(fullPath)}...");
         var args = new List<string>
@@ -324,8 +367,6 @@ public static class Wd14OnnxTagger
         }
 
         string repoId = ResolveModelId(options.ModelId);
-        string pythonExe = await EnsureEnvironmentAsync(progress, ct).ConfigureAwait(false);
-        string workerPath = GetWorkerScriptPath();
 
         progress?.Report($"[WD14] Scanning images in {dir}...");
         string[] allImages = await Task.Run(() => FoundryPaths.SafeEnumerateFiles(dir)
@@ -338,7 +379,7 @@ public static class Wd14OnnxTagger
 
         int total = targets.Length;
         int skippedExisting = 0;
-        var jobs = new List<object>(total);
+        var nativeJobs = new List<(string ImagePath, string TxtPath, string RelativePath)>(total);
 
         await Task.Run(() =>
         {
@@ -351,16 +392,11 @@ public static class Wd14OnnxTagger
                     skippedExisting++;
                     continue;
                 }
-                jobs.Add(new
-                {
-                    image_path = imgPath,
-                    txt_path = txtPath,
-                    relative_path = Path.GetRelativePath(dir, imgPath)
-                });
+                nativeJobs.Add((imgPath, txtPath, Path.GetRelativePath(dir, imgPath)));
             }
         }, ct).ConfigureAwait(false);
 
-        if (jobs.Count == 0)
+        if (nativeJobs.Count == 0)
         {
             progress?.Report($"[WD14] Nothing to tag — all {skippedExisting:N0} / {total:N0} images already have non-empty .txt captions.");
             return new VisionCaptionBatchSummary
@@ -375,7 +411,62 @@ public static class Wd14OnnxTagger
             };
         }
 
-        progress?.Report($"[WD14] Queued {jobs.Count:N0} images ({skippedExisting:N0} already captioned). Loading ONNX session...");
+        // Primary path: 100% Native Zero-Python C# ONNX Runtime batch tagging (1 persistent session for all images!)
+        bool nativeFailedInit = false;
+        try
+        {
+            progress?.Report($"[WD14 Native C#] Queued {nativeJobs.Count:N0} images ({skippedExisting:N0} already captioned). Loading native ONNX session (Zero Python)...");
+            using var session = await NativeOnnxWd14.OpenSessionAsync(repoId, progress, ct).ConfigureAwait(false);
+            int natCaptioned = 0, natFailed = 0;
+            await Task.Run(() =>
+            {
+                foreach (var (imgPath, txtPath, rel) in nativeJobs)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    try
+                    {
+                        var res = session.PredictImage(imgPath, options);
+                        File.WriteAllText(txtPath, res.Caption, Utf8NoBom);
+                        natCaptioned++;
+                        int done = skippedExisting + natCaptioned + natFailed;
+                        if (natCaptioned <= 5 || done % 10 == 0 || done == total)
+                        {
+                            progress?.Report($"[WD14 Native {done:N0}/{total:N0}] {rel} -> {Truncate(res.Caption, 88)}");
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        natFailed++;
+                        if (natFailed <= 20)
+                            progress?.Report($"[WD14 Native FAIL] {rel}: {Truncate(ex.Message, 120)}");
+                    }
+                }
+            }, ct).ConfigureAwait(false);
+
+            return new VisionCaptionBatchSummary
+            {
+                Directory = dir,
+                ResolvedModel = $"WD14 ({repoId} [{session.ProviderLabel}])",
+                TotalImages = total,
+                Captioned = natCaptioned,
+                SkippedExisting = skippedExisting,
+                SkippedRefusals = 0,
+                Failed = natFailed
+            };
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception nativeEx)
+        {
+            nativeFailedInit = true;
+            progress?.Report($"[WD14] Native C# ORT unavailable ({Truncate(nativeEx.Message, 140)}) — falling back to Python worker...");
+        }
+
+        if (!nativeFailedInit) { /* unreachable */ }
+        string pythonExe = await EnsureEnvironmentAsync(progress, ct).ConfigureAwait(false);
+        string workerPath = GetWorkerScriptPath();
+
+        var jobs = nativeJobs.Select(j => (object)new { image_path = j.ImagePath, txt_path = j.TxtPath, relative_path = j.RelativePath }).ToList();
+        progress?.Report($"[WD14] Queued {jobs.Count:N0} images ({skippedExisting:N0} already captioned). Loading Python ONNX session...");
 
         string tempManifest = Path.Combine(Path.GetTempPath(), $"diffusion_forge_wd14_{Guid.NewGuid():N}.json");
         await File.WriteAllTextAsync(tempManifest, JsonSerializer.Serialize(jobs), Utf8NoBom, ct).ConfigureAwait(false);

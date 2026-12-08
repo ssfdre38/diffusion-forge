@@ -8,9 +8,9 @@ Build a **brand-new image generation model completely from scratch using your ow
 
 Sibling pillar alongside `model-studio-ide` (LLMs) and [`lora-forge`](https://github.com/ssfdre38/lora-forge) (LoRA adapters), dedicated 100% to **from-scratch image model creation**.
 
-## Minimal-Python, Native-First Architecture
+## 100% Zero-Python Native `.NET 10` Architecture
 
-Everything that does not strictly require GPU/TPU autograd runs **100% natively in zero-NuGet `.NET 10` C#** (with an optional isolated ONNX worker if you choose local WD14 tagging):
+Every single step of the **Clean-Room From-Scratch** workflow now runs **100% natively in zero-NuGet `.NET 10` C#** with **zero Python installation required** (while retaining an optional single-file `train_kernel.py` strictly for NVIDIA CUDA GPUs, Google Cloud TPU v5e/v6e, or Hybrid Open-Latent mode):
 
 | Stage | Engine | Python Needed? |
 |---|---|---|
@@ -18,17 +18,17 @@ Everything that does not strictly require GPU/TPU autograd runs **100% natively 
 | Image Header/EOF Audit, SHA-256 Dedupe & POSIX `.tar` Sharding | **Native `.NET 10` C#** | **No** |
 | Zero-Hang Async NAS / UNC Drive Browser (`HKCU\Network`) | **Native `.NET 10` C#** (`NasFolderPickerWindow`) | **No** |
 | Filename/Folder & Vision LLM Auto-Captioning (Ollama / Haven / OpenAI) | **Native `.NET 10` C#** (`VisionShardCaptioner`) | **No** |
-| Fast Local WD14 v3 ONNX Image Tagger (`swinv2`/`vit`/`convnext`/`eva02`) | **Zero-NuGet C# Orchestrator** + isolated `onnxruntime` venv | Isolated auto-venv (optional) |
+| Fast Local WD14 v3 ONNX Image Tagger (`swinv2`/`vit`/`convnext`/`eva02`) | **Native `.NET 10` C# P/Invoke (`OrtApi v17`)** (`NativeOnnxWd14`) | **No** (auto-downloads ~12 MB ORT lib) |
 | Clean-Room Dataset Tokenizer Training (`tokenizer.json`) | **Native `.NET 10` C#** (`CleanRoomTokenizer`) | **No** |
+| Clean-Room From-Scratch Training (KL-VAE + Text Transformer + HavenDiT) | **Native `.NET 10` AVX2/FMA SIMD Autograd** (`NativeScratchTrainer`) | **No** (optional `train_kernel.py` for CUDA/TPU) |
 | Clean-Room Prompt-to-Image Generation + PNG Encoding | **Native `.NET 10` SIMD C#** (`NativeImageGenerator` + `NativePngWriter`) | **No** |
 | `HavenBundle` SafeTensors Packaging, Audit & GGUF v3 Q8_0 Export | **Native `.NET 10` C#** | **No** |
 | OpenAI-Compatible HTTP/REST API Server (`serve`, hot-RAM weights) | **Native `.NET 10` C#** (`DiffusionForgeApiServer`) | **No** |
-| GPU/TPU Backpropagation (KL-VAE & Rectified Flow DiT Autograd) | Single minimal `train_kernel.py` (constant-RAM unlimited `.tar` streaming) | Only during training |
 
 ## The 5-Step From-Scratch Workflow
 
 1. **New Model & Setup (`init`, `blueprint`, `doctor`, `setup-venv`)**:
-   - **100% Clean-Room Mode (Default — Zero Pretrained Weights Anywhere!)**: Emits just **one single minimal Python kernel (`train_kernel.py`)** strictly for GPU/TPU backpropagation of your own **Clean-Room KL-VAE**, **Text Transformer**, and **Rectified Flow Latent DiT** (2D Axial RoPE, QK-RMSNorm, SwiGLU, Cross-Attention, adaLN-Zero). Tokenizer training and full prompt-to-image generation run **100% natively in `.NET 10` C#**.
+   - **100% Clean-Room Mode (Default — Zero Pretrained Weights & Zero Python Required!)**: Trains your own **Clean-Room KL-VAE**, **Text Transformer**, and **Rectified Flow Latent DiT** (2D Axial RoPE, QK-RMSNorm, SwiGLU, Cross-Attention, adaLN-Zero) natively in **`.NET 10` AVX2/FMA SIMD C#** (`--engine auto` or `--engine native`) — or seamlessly switches to the single minimal `train_kernel.py` (`--engine pytorch`) when an NVIDIA CUDA GPU or Google Cloud TPU is available. Checkpoints (`.safetensors`), `metrics.jsonl`, and `tokenizer.json` are **100% interchangeable** between Native C# and PyTorch!
    - **Hybrid Open-Latent Mode**: Trains a brand-new Rectified Flow DiT generator from scratch while optionally pairing a frozen open 16-ch FLUX / 4-ch SDXL VAE + T5/CLIP encoder for faster 512px/1024px convergence on GPU or Cloud TPU `v6e`.
    - Size presets from **Micro (~27M DiT / 42.6M owned, 128px→256px single-GPU starter)** up to **XL (~1.6B DiT, 256px→512px→1024px)**.
    - Built-in **Environment Doctor** + one-click isolated project `.venv` setup.
@@ -37,15 +37,15 @@ Everything that does not strictly require GPU/TPU autograd runs **100% natively 
    - **Zero-Hang NAS & Network Storage Support**: Async zero-COM dark NAS browser (`NAS...`), automatic `HKCU\Network` mapped-drive to UNC translation even in elevated sessions, and safe scanning that skips `#recycle`, `#snapshot`, `@eaDir`, and `$RECYCLE.BIN`.
    - Parallel binary image header + EOF truncation auditor (`PNG` `IHDR`/`IEND`/`acTL`, `JPEG` `SOF`/EXIF/`FFD9`, `WebP`, `BMP`), SHA-256 deduplication, 64px aspect-ratio bucketing, and streaming **POSIX `ustar` `.tar` WebDataset sharding**.
    - **Three Captioning Backends**:
-     - **Local WD14 v3 ONNX Tagger (`--backend wd14`)**: SmilingWolf `swinv2`, `vit`, `convnext`, and `eva02` models — sub-second CPU tagging (~400 MB RAM, zero refusals, resumable, auto-reuses existing `LoraForge\wd14-venv` if present).
+     - **Local WD14 v3 ONNX Tagger (`--backend wd14`)**: SmilingWolf `swinv2`, `vit`, `convnext`, and `eva02` models executed via **direct zero-Python C# P/Invoke to Microsoft's `OrtApi v17` C API** (~400 MB RAM, zero refusals, resumable, auto-reuses cached models/DLLs or fetches them directly over HTTPS).
      - **Local Vision LLMs**: Built-in backend selector + auto-detect for **Ollama** (native `/api/chat` with `num_ctx=4096` OOM protection), **Haven / `llama-server`** (Gemma 4 / Ava 4.5 SigLIP), **LM Studio**, or any OpenAI-compatible Vision endpoint.
      - **Instant Zero-Server Filename/Folder Captions (`--fallback-from-filenames`)**.
    - **Native C# Clean-Room Tokenizer (`tokenize`)** trains `out/tokenizer.json` directly from `.tar` shards or raw `.txt` captions with zero Python.
 
 3. **Train From Scratch (`train`)**:
-   - **Unlimited Dataset Size**: `train_kernel.py` streams one `.tar` shard at a time in constant RAM (no 16K image ceiling) with sharded `.pt` latent precaching and multi-chip TPU sharding.
-   - Pre-builds `out/tokenizer.json` natively in C#, then launches and supervises `train_kernel.py` (**Phase 1 Clean-Room KL-VAE** and **Phase 2 Rectified Flow `HavenDiT` + `CleanRoomTextEncoder`**) directly from inside the WPF Studio or CLI.
-   - Live step/loss/speed/LR KPIs, native WPF **Live Loss Curve**, and **Live Decoded Sample Preview PNGs** showing your brand-new model learning to draw images from noise in real time.
+   - **Choose Your Engine (`--engine auto|native|pytorch`)**: `Auto` runs **100% Zero-Python Native C# AVX2/FMA SIMD** on CPU (or when Python isn't installed) and automatically selects **PyTorch CUDA/TPU** when an NVIDIA GPU or Cloud TPU is present. Checkpoints are 100% cross-compatible — you can start in C#, resume in PyTorch CUDA, or vice versa.
+   - **Unlimited Dataset Size**: Both `NativeScratchTrainer` and `train_kernel.py` index `.tar` headers in O(1) seek time (~5 MB RAM) for true global cross-shard I.I.D. shuffling across unlimited datasets, with built-in 2-scale structural + BT.601 chroma losses, procedural calibration priors (Macbeth ColorChecker, 360° HSV color wheel, 3D spheres, sharp geometry, spatial grounding), Smart Augmentations, rolling checkpoint retention, graceful stop, and auto-resume.
+   - Live step/loss/speed/LR KPIs, native WPF **Live Loss Curve**, **12-Sector HSV Color Wheel + 24-Bin RGB Spectrum Scope**, and **Live Decoded Sample Preview PNGs**.
 
 4. **Generate & Test (`generate`)**:
    - Runs **100% natively in `.NET 10` SIMD C# (`NativeImageGenerator` + `NativePngWriter`) with ZERO Python required** for Clean-Room projects AND standalone portable **`HavenBundle` `.safetensors`** files!
@@ -58,7 +58,7 @@ Everything that does not strictly require GPU/TPU autograd runs **100% natively 
 
 ```bash
 dotnet run                                                          # Launch 5-tab WPF Studio (Windows)
-dotnet run -- test                                                  # Run unit test suite (15 tests, incl. live native C# PNG gen)
+dotnet run -- test                                                  # Run unit test suite (18 tests, incl. finite-diff grads & zero-Python E2E)
 
 # 1. Initialize a 100% Clean-Room Micro image model project (emits ONLY 1 thin train_kernel.py)
 dotnet run -- init ./my_model --name my_model --mode clean-room --preset micro
@@ -74,8 +74,8 @@ dotnet run -- caption ./raw_images --fallback-from-filenames        # Instant ze
 dotnet run -- curate ./raw_images ./my_model/shards --res 256 --min-side 128
 dotnet run -- tokenize ./my_model/shards ./my_model/out/tokenizer.json
 
-# 4. Train your brand-new VAE + Text Encoder + Rectified Flow DiT on GPU/TPU
-dotnet run -- train ./my_model --phase all
+# 4. Train your brand-new VAE + Text Encoder + Rectified Flow DiT (Zero-Python C# SIMD on CPU, or PyTorch on CUDA/TPU)
+dotnet run -- train ./my_model --phase all --engine auto
 
 # 5. Generate PNGs 100% natively in C# (Zero Python!) & package into portable SafeTensors/GGUF
 dotnet run -- generate ./my_model --prompt "your prompt here" --out ./my_model/out/sample.png
