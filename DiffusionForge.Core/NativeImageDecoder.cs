@@ -124,42 +124,73 @@ public static class NativeImageDecoder
     }
 
     /// <summary>
-    /// Aspect-preserving smart pan/crop + optional 50% horizontal flip -> CHW float32 tensor in [-1, 1].
-    /// Matches train_kernel.py's _smart_transform_image cleanly for 100% parity!
+    /// Computes area-preserving multi-aspect-ratio (Width, Height) buckets around targetRes,
+    /// each divisible by align (VaeDownsample * PatchSize, typically 16), so portrait/landscape photos
+    /// keep 100% of heads, feet, and full compositions intact without square-crop slicing.
+    /// </summary>
+    public static (int Width, int Height)[] GetAspectBuckets(int targetRes, int align = 16)
+    {
+        align = Math.Max(8, align);
+        int sq = Math.Max(align, (targetRes / align) * align);
+        if (sq <= align * 2) return [(sq, sq)];
+
+        double targetArea = (double)sq * sq;
+        double[] ratios = [1.0, 0.78, 0.62, 1.28, 1.60]; // 1:1, portrait ~7:9, tall ~5:8, landscape ~9:7, wide ~8:5
+        var set = new HashSet<(int, int)>();
+        var result = new List<(int, int)>();
+        foreach (double ar in ratios)
+        {
+            int bw = Math.Max(align * 2, (int)Math.Round(Math.Sqrt(targetArea * ar) / align) * align);
+            int bh = Math.Max(align * 2, (int)Math.Round(Math.Sqrt(targetArea / ar) / align) * align);
+            if (set.Add((bw, bh))) result.Add((bw, bh));
+        }
+        return result.ToArray();
+    }
+
+    /// <summary>Snaps an image's native (srcW, srcH) to the closest area-preserving aspect bucket.</summary>
+    public static (int Width, int Height) SnapToAspectBucket(int srcW, int srcH, int targetRes, int align = 16)
+    {
+        var buckets = GetAspectBuckets(targetRes, align);
+        double srcAr = (double)Math.Max(1, srcW) / Math.Max(1, srcH);
+        var best = buckets[0];
+        double bestErr = double.MaxValue;
+        foreach (var b in buckets)
+        {
+            double err = Math.Abs(Math.Log(srcAr) - Math.Log((double)b.Width / b.Height));
+            if (err < bestErr) { bestErr = err; best = b; }
+        }
+        return best;
+    }
+
+    /// <summary>
+    /// Aspect-preserving smart pan/crop + optional 50% horizontal flip -> CHW float32 tensor in [-1, 1]
+    /// supporting arbitrary rectangular (targetW, targetH) aspect buckets!
     /// </summary>
     public static (float[] TensorChw, bool Flipped) SmartTransformToTrainingTensor(
         DecodedRgbImage src,
-        int res,
+        int targetW,
+        int targetH,
         Random rng,
-        bool smartAug = true)
+        bool smartAug = true,
+        bool forceFlip = false)
     {
-        double scaleJitter = smartAug ? (1.0 + rng.NextDouble() * 0.12) : 1.0;
-        int targetShort = Math.Max(res, (int)Math.Round(res * scaleJitter));
-        int nw, nh;
-        if (src.Width <= src.Height)
-        {
-            nw = targetShort;
-            nh = Math.Max(res, (int)Math.Round(src.Height * (targetShort / (double)src.Width)));
-        }
-        else
-        {
-            nh = targetShort;
-            nw = Math.Max(res, (int)Math.Round(src.Width * (targetShort / (double)src.Height)));
-        }
+        double scaleJitter = smartAug ? (1.0 + rng.NextDouble() * 0.10) : 1.0;
+        double scale = Math.Max((double)targetW / Math.Max(1, src.Width), (double)targetH / Math.Max(1, src.Height)) * scaleJitter;
+        int nw = Math.Max(targetW, (int)Math.Round(src.Width * scale));
+        int nh = Math.Max(targetH, (int)Math.Round(src.Height * scale));
 
-        int x0 = smartAug ? rng.Next(0, Math.Max(0, nw - res) + 1) : Math.Max(0, (nw - res) / 2);
-        int y0 = smartAug ? rng.Next(0, Math.Max(0, nh - res) + 1) : Math.Max(0, (nh - res) / 2);
-        bool flip = smartAug && rng.NextDouble() < 0.5;
+        int x0 = smartAug ? rng.Next(0, Math.Max(0, nw - targetW) + 1) : Math.Max(0, (nw - targetW) / 2);
+        int y0 = smartAug ? rng.Next(0, Math.Max(0, nh - targetH) + 1) : Math.Max(0, (nh - targetH) / 2);
+        bool flip = forceFlip || (smartAug && rng.NextDouble() < 0.5);
 
-        // Direct cropped bicubic sampling (avoids allocating full intermediate resized image!)
-        float[] chw = new float[3 * res * res];
-        int hw = res * res;
+        float[] chw = new float[3 * targetH * targetW];
+        int hw = targetH * targetW;
         float sx = (float)src.Width / nw;
         float sy = (float)src.Height / nh;
         byte[] rgb = src.Rgb;
         int sw = src.Width, sh = src.Height;
 
-        for (int dy = 0; dy < res; dy++)
+        for (int dy = 0; dy < targetH; dy++)
         {
             float fy = (y0 + dy + 0.5f) * sy - 0.5f;
             int iy = (int)MathF.Floor(fy);
@@ -173,9 +204,9 @@ public static class NativeImageDecoder
             int yC = Math.Clamp(iy + 1, 0, sh - 1) * sw;
             int yD = Math.Clamp(iy + 2, 0, sh - 1) * sw;
 
-            for (int dx = 0; dx < res; dx++)
+            for (int dx = 0; dx < targetW; dx++)
             {
-                int sampleDx = flip ? (res - 1 - dx) : dx;
+                int sampleDx = flip ? (targetW - 1 - dx) : dx;
                 float fx = (x0 + sampleDx + 0.5f) * sx - 0.5f;
                 int ix = (int)MathF.Floor(fx);
                 float tx = fx - ix;
@@ -194,7 +225,7 @@ public static class NativeImageDecoder
                 AccumRow(rgb, yC, xA, xB, xC, xD, wx0, wx1, wx2, wx3, wy2, ref r, ref g, ref b);
                 AccumRow(rgb, yD, xA, xB, xC, xD, wx0, wx1, wx2, wx3, wy3, ref r, ref g, ref b);
 
-                int p = dy * res + dx;
+                int p = dy * targetW + dx;
                 chw[p] = Math.Clamp(r * (2f / 255f) - 1f, -1f, 1f);
                 chw[hw + p] = Math.Clamp(g * (2f / 255f) - 1f, -1f, 1f);
                 chw[2 * hw + p] = Math.Clamp(b * (2f / 255f) - 1f, -1f, 1f);
@@ -203,6 +234,13 @@ public static class NativeImageDecoder
 
         return (chw, flip);
     }
+
+    public static (float[] TensorChw, bool Flipped) SmartTransformToTrainingTensor(
+        DecodedRgbImage src,
+        int res,
+        Random rng,
+        bool smartAug = true) =>
+        SmartTransformToTrainingTensor(src, res, res, rng, smartAug, forceFlip: false);
 
     public static byte[] ResizeBicubicRgb(byte[] src, int sw, int sh, int dw, int dh)
     {

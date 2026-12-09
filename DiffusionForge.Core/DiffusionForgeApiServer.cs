@@ -475,7 +475,7 @@ public sealed class DiffusionForgeApiServer : IAsyncDisposable
         int steps = Math.Clamp(GetJsonInt(root, "steps", 28), 1, 150);
         double cfg = Math.Clamp(GetJsonDouble(root, "cfg_scale", GetJsonDouble(root, "cfg", 5.0)), 1.0, 20.0);
         int baseSeed = GetJsonInt(root, "seed", Random.Shared.Next(1, 999999));
-        int resolution = ParseRequestedResolution(root);
+        var (resolution, reqWidth, reqHeight) = ParseRequestedDimensions(root);
         string responseFormat = GetJsonString(root, "response_format", "b64_json").ToLowerInvariant();
         if (responseFormat == "b64_json" && (req.Headers["Accept"]?.Contains("image/png", StringComparison.OrdinalIgnoreCase) ?? false) && n == 1)
         {
@@ -494,7 +494,7 @@ public sealed class DiffusionForgeApiServer : IAsyncDisposable
             {
                 int seed = baseSeed + i;
                 var imgRes = await Task.Run(() => NativeImageGenerator.GeneratePngBytes(
-                    loaded, prompt, negative, steps, cfg, resolution, seed, _log, ct), ct).ConfigureAwait(false);
+                    loaded, prompt, negative, steps, cfg, resolution, seed, _log, ct, width: reqWidth, height: reqHeight), ct).ConfigureAwait(false);
                 results.Add(imgRes);
             }
 
@@ -589,7 +589,8 @@ public sealed class DiffusionForgeApiServer : IAsyncDisposable
             q["name"] ?? "my_image_model",
             q["mode"] ?? "clean-room",
             q["preset"] ?? "micro",
-            q["backend"] ?? "local");
+            q["backend"] ?? "local",
+            int.TryParse(q["vae_channels"], out int vc) ? vc : null);
         var est = DitBlueprint.Estimate(profile);
         return WriteJsonAsync(resp, 200, new { profile, estimate = est });
     }
@@ -606,7 +607,8 @@ public sealed class DiffusionForgeApiServer : IAsyncDisposable
             name,
             GetJsonString(r, "mode", "clean-room"),
             GetJsonString(r, "preset", "micro"),
-            GetJsonString(r, "backend", "local")) with
+            GetJsonString(r, "backend", "local"),
+            GetJsonInt(r, "vae_channels", 0) is int vc and > 0 ? vc : null) with
         {
             ProjectDir = targetDir
         };
@@ -751,7 +753,10 @@ public sealed class DiffusionForgeApiServer : IAsyncDisposable
             BatchSizeOverride = GetJsonInt(r, "batch_size", 0),
             ShardsDirOverride = shardsDir,
             RawImagesDirOverride = rawDir,
-            ValidationPrompt = GetJsonStringOrNull(r, "val_prompt")
+            ValidationPrompt = GetJsonStringOrNull(r, "val_prompt"),
+            EnableVaePatchGanOverride = r.TryGetProperty("enable_patch_gan", out var pg) && (pg.ValueKind == JsonValueKind.True || pg.ValueKind == JsonValueKind.False) ? pg.GetBoolean() : null,
+            EnableAspectBucketingOverride = r.TryGetProperty("enable_aspect_bucketing", out var ab) && (ab.ValueKind == JsonValueKind.True || ab.ValueKind == JsonValueKind.False) ? ab.GetBoolean() : null,
+            UseLatentCacheOverride = r.TryGetProperty("use_latent_cache", out var lc) && (lc.ValueKind == JsonValueKind.True || lc.ValueKind == JsonValueKind.False) ? lc.GetBoolean() : null
         };
 
         var job = StartBackgroundJob("train", async (j, ct) =>
@@ -969,7 +974,7 @@ public sealed class DiffusionForgeApiServer : IAsyncDisposable
                CryptographicOperations.FixedTimeEquals(expectedBytes, suppliedBytes);
     }
 
-    private static ScratchDitProfile BuildProfileFromParams(string name, string modeRaw, string presetRaw, string backendRaw)
+    private static ScratchDitProfile BuildProfileFromParams(string name, string modeRaw, string presetRaw, string backendRaw, int? vaeChannels = null)
     {
         FoundryMode mode = modeRaw.ToLowerInvariant() is "hybrid" or "open-latent"
             ? FoundryMode.HybridOpenLatent
@@ -987,22 +992,31 @@ public sealed class DiffusionForgeApiServer : IAsyncDisposable
             ? ComputeTarget.CloudTpuXla
             : ComputeTarget.LocalGpuOrCpu;
 
-        return DitBlueprint.CreatePreset(preset, mode, backend, name);
+        return DitBlueprint.CreatePreset(preset, mode, backend, name, cleanRoomVaeChannels: vaeChannels);
     }
 
-    private static int ParseRequestedResolution(JsonElement root)
+    private static (int Resolution, int Width, int Height) ParseRequestedDimensions(JsonElement root)
     {
+        int explicitW = GetJsonInt(root, "width", 0);
+        int explicitH = GetJsonInt(root, "height", 0);
         int explicitRes = GetJsonInt(root, "resolution", 0);
-        if (explicitRes > 0) return explicitRes;
 
         string? size = GetJsonStringOrNull(root, "size");
         if (!string.IsNullOrWhiteSpace(size))
         {
-            string first = size.Split(['x', 'X'], StringSplitOptions.RemoveEmptyEntries)[0];
-            if (int.TryParse(first, CultureInfo.InvariantCulture, out int parsed) && parsed > 0)
-                return parsed;
+            string[] parts = size.Split(['x', 'X'], StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length >= 2 &&
+                int.TryParse(parts[0], CultureInfo.InvariantCulture, out int sw) && sw > 0 &&
+                int.TryParse(parts[1], CultureInfo.InvariantCulture, out int sh) && sh > 0)
+            {
+                return (explicitRes, explicitW > 0 ? explicitW : sw, explicitH > 0 ? explicitH : sh);
+            }
+            if (parts.Length == 1 && int.TryParse(parts[0], CultureInfo.InvariantCulture, out int s1) && s1 > 0)
+            {
+                return (explicitRes > 0 ? explicitRes : s1, explicitW, explicitH);
+            }
         }
-        return 0;
+        return (explicitRes, explicitW, explicitH);
     }
 
     private static async Task<JsonDocument> ReadJsonBodyAsync(HttpListenerRequest req, CancellationToken ct)

@@ -352,15 +352,21 @@ public partial class MainWindow : Window
             ? ComputeTarget.CloudTpuXla
             : ComputeTarget.LocalGpuOrCpu;
 
+        int? vaeChannels = mode == FoundryMode.CleanRoomScratch
+            ? (SetupVaeChannelsBox.SelectedIndex == 1 ? 16 : 4)
+            : null;
+
         string name = string.IsNullOrWhiteSpace(ProjectNameBox.Text) ? "my_image_model" : ProjectNameBox.Text.Trim();
         string projDir = string.IsNullOrWhiteSpace(ProjectDirBox.Text) ? Path.GetFullPath("./" + name) : ProjectDirBox.Text.Trim();
 
-        return DitBlueprint.CreatePreset(preset, mode, backend, name) with
+        return DitBlueprint.CreatePreset(preset, mode, backend, name, cleanRoomVaeChannels: vaeChannels) with
         {
             ProjectDir = projDir,
             RawImagesDir = RawImagesDirBox.Text.Trim(),
             InjectCalibrationPriors = TrainCalibrationCheck.IsChecked != false,
-            SmartAugmentations = TrainSmartAugCheck.IsChecked != false
+            SmartAugmentations = TrainSmartAugCheck.IsChecked != false,
+            EnableVaePatchGan = TrainPatchGanCheck.IsChecked != false,
+            EnableAspectBucketing = TrainAspectBucketCheck.IsChecked != false
         };
     }
 
@@ -444,8 +450,11 @@ public partial class MainWindow : Window
             PresetLargeRadio.IsChecked = profile.Preset == DitPreset.Large;
             PresetXlRadio.IsChecked = profile.Preset == DitPreset.Xl;
             SetupBackendBox.SelectedIndex = profile.Backend == ComputeTarget.CloudTpuXla ? 1 : 0;
+            SetupVaeChannelsBox.SelectedIndex = profile.LatentChannels == 16 ? 1 : 0;
             TrainCalibrationCheck.IsChecked = profile.InjectCalibrationPriors;
             TrainSmartAugCheck.IsChecked = profile.SmartAugmentations;
+            TrainPatchGanCheck.IsChecked = profile.EnableVaePatchGan;
+            TrainAspectBucketCheck.IsChecked = profile.EnableAspectBucketing;
 
             if (!string.IsNullOrWhiteSpace(profile.RawImagesDir) && Directory.Exists(profile.RawImagesDir))
             {
@@ -504,7 +513,7 @@ public partial class MainWindow : Window
             {
                 SetupPreviewBox.Text =
                     $"ENVIRONMENT DOCTOR\n" +
-                    $"  Native C# SIMD      : Ready (Zero-Python Clean-Room Trainer + Native WD14 ONNX + Native Generator)\n" +
+                    $"  Native C# Compute   : {rep.NativeGpuInfo.DeviceName} [{rep.NativeGpuInfo.Kind}] ({rep.NativeGpuInfo.DriverDetail}) — Zero-Python Ready\n" +
                     $"  Python (Optional)   : {rep.ResolvedPython ?? "(not installed — optional)"} ({rep.PythonVersion})\n" +
                     $"  PyTorch / CUDA      : torch={rep.HasTorch} ({rep.TorchVersion}) | CUDA={rep.CudaAvailable} {rep.GpuName}\n" +
                     $"  PyTorch Packages    : torchvision={rep.HasTorchvision} | safetensors={rep.HasSafetensors} | pillow={rep.HasPillow}\n" +
@@ -528,10 +537,15 @@ public partial class MainWindow : Window
     {
         if (string.IsNullOrWhiteSpace(line) || !line.Contains("[Kernel] Device:", StringComparison.OrdinalIgnoreCase))
             return;
+        bool isNativeCuda = line.Contains("Device: CUDA/cuBLAS", StringComparison.OrdinalIgnoreCase);
+        bool isNativeVulkan = line.Contains("Device: Vulkan Compute", StringComparison.OrdinalIgnoreCase);
         bool isCuda = line.Contains("Device: CUDA", StringComparison.OrdinalIgnoreCase);
-        bool isNative = line.Contains("Native C#", StringComparison.OrdinalIgnoreCase);
-        string shortLabel = isCuda ? "CUDA Ready (Active)" : (isNative ? "Native C# SIMD (Active)" : "CPU Ready (Active)");
-        if (isCuda)
+        bool isNative = isNativeCuda || isNativeVulkan || line.Contains("Native C#", StringComparison.OrdinalIgnoreCase);
+        string shortLabel = isNativeCuda ? "Native CUDA/cuBLAS (Active)"
+            : isNativeVulkan ? "Native Vulkan GPU (Active)"
+            : isCuda ? "CUDA Ready (Active)"
+            : (isNative ? "Native C# SIMD (Active)" : "CPU Ready (Active)");
+        if (isCuda && !isNativeCuda)
         {
             int p0 = line.IndexOf('(');
             int p1 = p0 >= 0 ? line.IndexOf(')', p0 + 1) : -1;
@@ -590,10 +604,12 @@ public partial class MainWindow : Window
     {
         string shortLabel = rep.CudaAvailable && rep.IsPyTorchCleanRoomReady
             ? $"CUDA Ready ({rep.GpuName})"
-            : rep.IsPyTorchCleanRoomReady
-                ? $"Native C# + PyTorch {rep.TorchVersion}"
-                : "Native C# Ready (Zero Python)";
-        Color dotColor = (rep.CudaAvailable && rep.IsPyTorchCleanRoomReady)
+            : rep.NativeGpuInfo.IsGpuAccelerated
+                ? $"Native {rep.NativeGpuInfo.Kind} ({rep.NativeGpuInfo.DeviceName})"
+                : rep.IsPyTorchCleanRoomReady
+                    ? $"Native C# + PyTorch {rep.TorchVersion}"
+                    : "Native C# Ready (Zero Python)";
+        Color dotColor = ((rep.CudaAvailable && rep.IsPyTorchCleanRoomReady) || rep.NativeGpuInfo.IsGpuAccelerated)
             ? Color.FromRgb(16, 185, 129)
             : Color.FromRgb(6, 182, 212);
 
@@ -1165,6 +1181,8 @@ public partial class MainWindow : Window
         bool synthetic = TrainSyntheticCheck.IsChecked == true;
         bool useCalibration = TrainCalibrationCheck.IsChecked != false;
         bool useSmartAug = TrainSmartAugCheck.IsChecked != false;
+        bool usePatchGan = TrainPatchGanCheck.IsChecked != false;
+        bool useAspectBucket = TrainAspectBucketCheck.IsChecked != false;
         string? shardsOverride = string.IsNullOrWhiteSpace(ShardsDirBox.Text) ? null : ShardsDirBox.Text.Trim();
         string? rawOverride = string.IsNullOrWhiteSpace(RawImagesDirBox.Text) ? null : RawImagesDirBox.Text.Trim();
         string? valPrompt = string.IsNullOrWhiteSpace(TrainValPromptBox.Text) ? null : TrainValPromptBox.Text.Trim();
@@ -1248,7 +1266,9 @@ public partial class MainWindow : Window
                 RawImagesDirOverride = rawOverride,
                 ValidationPrompt = valPrompt,
                 InjectCalibrationPriorsOverride = useCalibration,
-                SmartAugmentationsOverride = useSmartAug
+                SmartAugmentationsOverride = useSmartAug,
+                EnableVaePatchGanOverride = usePatchGan,
+                EnableAspectBucketingOverride = useAspectBucket
             }, log, telemetry, token);
 
             RefreshCheckpointsList();
@@ -2221,7 +2241,21 @@ public partial class MainWindow : Window
         int steps = int.TryParse(GenStepsBox.Text, CultureInfo.InvariantCulture, out int st) ? st : 28;
         double cfg = double.TryParse(GenCfgBox.Text, CultureInfo.InvariantCulture, out double cf) ? cf : 5.0;
         int seed = int.TryParse(GenSeedBox.Text, CultureInfo.InvariantCulture, out int sd) ? sd : 42;
-        int res = int.TryParse(GenResBox.Text, CultureInfo.InvariantCulture, out int rs) ? rs : 0;
+        int res = 0, reqW = 0, reqH = 0;
+        string rawSize = GenResBox.Text.Trim();
+        if (rawSize.Contains('x', StringComparison.OrdinalIgnoreCase))
+        {
+            string[] parts = rawSize.Split(['x', 'X'], StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length >= 2)
+            {
+                _ = int.TryParse(parts[0], CultureInfo.InvariantCulture, out reqW);
+                _ = int.TryParse(parts[1], CultureInfo.InvariantCulture, out reqH);
+            }
+        }
+        else
+        {
+            _ = int.TryParse(rawSize, CultureInfo.InvariantCulture, out res);
+        }
 
         string? selectedCkpt = GenCheckpointBox.SelectedIndex > 0 && GenCheckpointBox.SelectedItem is string sel
             ? (Path.IsPathRooted(sel) ? sel : Path.Combine(projDir, "out", sel))
@@ -2246,7 +2280,9 @@ public partial class MainWindow : Window
                 Steps = steps,
                 CfgScale = cfg,
                 Seed = seed,
-                Resolution = res
+                Resolution = res,
+                Width = reqW,
+                Height = reqH
             }, log);
 
             if (File.Exists(imgPath))

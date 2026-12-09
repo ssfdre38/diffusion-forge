@@ -91,7 +91,7 @@ public static class Program
         string? pythonPath = GetStringArgOrNull(args, "--python");
         var rep = await FoundryRuntime.ProbeEnvironmentAsync(projectDir, pythonPath).ConfigureAwait(false);
         Console.WriteLine($"Diffusion Forge Environment Doctor:");
-        Console.WriteLine($"  Native C# SIMD      : Ready (Zero-Python Clean-Room Trainer + Native WD14 ONNX + Native Generator)");
+        Console.WriteLine($"  Native C# Compute   : {rep.NativeGpuInfo.DeviceName} [{rep.NativeGpuInfo.Kind}] ({rep.NativeGpuInfo.DriverDetail}) — Zero-Python Ready");
         Console.WriteLine($"  Python (Optional)   : {rep.ResolvedPython ?? "(not installed — optional)"} ({rep.PythonVersion})");
         Console.WriteLine($"  PyTorch / CUDA      : torch={rep.HasTorch} ({rep.TorchVersion}) | CUDA={rep.CudaAvailable} {(string.IsNullOrEmpty(rep.GpuName) ? "" : $"[{rep.GpuName}]")}");
         Console.WriteLine($"  PyTorch Packages    : torchvision={rep.HasTorchvision} | safetensors={rep.HasSafetensors} | pillow={rep.HasPillow}");
@@ -252,13 +252,13 @@ public static class Program
     {
         if (args.Length < 1)
         {
-            Console.Error.WriteLine("Usage: diffusion-forge train <project_dir> [--phase all|vae|precache|dit] [--stage 1|2|3] [--engine auto|native|pytorch] [--synthetic] [--max-steps N] [--res N] [--batch-size N] [--shards-dir <dir>] [--raw-dir <dir>] [--val-prompt \"...\"] [--no-calibration-priors] [--no-smart-augment] [--python <path>]");
+            Console.Error.WriteLine("Usage: diffusion-forge train <project_dir> [--phase all|vae|precache|dit] [--stage 1|2|3] [--engine auto|native|pytorch] [--synthetic] [--max-steps N] [--res N] [--batch-size N] [--shards-dir <dir>] [--raw-dir <dir>] [--val-prompt \"...\"] [--no-calibration-priors] [--no-smart-augment] [--no-patch-gan] [--no-aspect-bucket] [--no-latent-cache] [--python <path>]");
             return 2;
         }
 
         TrainingEnginePreference engine = GetStringArg(args, "--engine", "auto").ToLowerInvariant() switch
         {
-            "native" or "csharp" or "c#" or "simd" => TrainingEnginePreference.NativeCSharp,
+            "native" or "csharp" or "c#" or "simd" or "vulkan" => TrainingEnginePreference.NativeCSharp,
             "pytorch" or "python" or "torch" or "cuda" => TrainingEnginePreference.PyTorchKernel,
             _ => TrainingEnginePreference.Auto
         };
@@ -279,7 +279,10 @@ public static class Program
             ValidationPrompt = GetStringArgOrNull(args, "--val-prompt"),
             PythonExecutable = GetStringArgOrNull(args, "--python"),
             InjectCalibrationPriorsOverride = HasFlag(args, "--no-calibration-priors") ? false : null,
-            SmartAugmentationsOverride = HasFlag(args, "--no-smart-augment") ? false : null
+            SmartAugmentationsOverride = HasFlag(args, "--no-smart-augment") ? false : null,
+            EnableVaePatchGanOverride = HasFlag(args, "--no-patch-gan") ? false : null,
+            EnableAspectBucketingOverride = HasFlag(args, "--no-aspect-bucket") ? false : null,
+            UseLatentCacheOverride = HasFlag(args, "--no-latent-cache") ? false : null
         }, log).ConfigureAwait(false);
     }
 
@@ -287,7 +290,7 @@ public static class Program
     {
         if (args.Length < 1)
         {
-            Console.Error.WriteLine("Usage: diffusion-forge generate <project_dir> --prompt \"...\" [--negative \"...\"] [--out sample.png] [--steps 28] [--cfg 5.0] [--res 0] [--seed 42] [--dit <path>]");
+            Console.Error.WriteLine("Usage: diffusion-forge generate <project_dir> --prompt \"...\" [--negative \"...\"] [--out sample.png] [--steps 28] [--cfg 5.0] [--res 0] [--width 0] [--height 0] [--seed 42] [--dit <path>]");
             return 2;
         }
         string? prompt = GetStringArgOrNull(args, "--prompt");
@@ -308,6 +311,8 @@ public static class Program
             Steps = GetIntArg(args, "--steps", 28),
             CfgScale = GetDoubleArg(args, "--cfg", 5.0),
             Resolution = GetIntArg(args, "--res", 0),
+            Width = GetIntArg(args, "--width", 0),
+            Height = GetIntArg(args, "--height", 0),
             Seed = GetIntArg(args, "--seed", 42),
             PythonExecutable = GetStringArgOrNull(args, "--python")
         }, log).ConfigureAwait(false);
@@ -498,10 +503,16 @@ public static class Program
         string? vaeArg = GetStringArgOrNull(args, "--vae");
         FoundryVaeKind? vae = vaeArg?.ToLowerInvariant() switch
         {
-            "cleanroom" or "custom" => FoundryVaeKind.CleanRoomCustom,
+            "cleanroom" or "cleanroom4" or "cleanroom16" or "custom" => FoundryVaeKind.CleanRoomCustom,
             "sdxl4" or "sdxl" => FoundryVaeKind.Sdxl4Ch,
             "flux16" or "flux" => FoundryVaeKind.Flux16Ch,
             _ => null
+        };
+        int? vaeChannels = GetIntArg(args, "--vae-channels", 0) switch
+        {
+            16 => 16,
+            4 => 4,
+            _ => vaeArg?.Equals("cleanroom16", StringComparison.OrdinalIgnoreCase) == true ? 16 : null
         };
 
         string? teArg = GetStringArgOrNull(args, "--te");
@@ -516,7 +527,7 @@ public static class Program
         };
 
         string name = GetStringArg(args, "--name", "my_image_model");
-        return DitBlueprint.CreatePreset(preset, mode, backend, name, vae, te);
+        return DitBlueprint.CreatePreset(preset, mode, backend, name, vae, te, vaeChannels);
     }
 
     private static GgufQuantType ParseQuant(string raw) => raw.ToLowerInvariant() switch
@@ -536,18 +547,18 @@ public static class Program
     private static void PrintUsage()
     {
         Console.WriteLine("""
-            Diffusion Forge — Native-First From-Scratch Image Model Studio (.NET 10)
-            Everything except GPU/TPU backprop (train_kernel.py) runs 100% natively in C# (Zero Python).
+            Diffusion Forge — 100% Native .NET 10 From-Scratch Image Model Studio (Zero-Python Ready)
+            Native C# CUDA/cuBLAS + Vulkan SPIR-V GPU + AVX2/FMA SIMD engine; optional PyTorch kernel for Cloud TPU / Hybrid.
             Commands:
-              init         <project_dir> [--name my_model] [--mode clean-room|hybrid] [--preset micro|tiny|s|b|l|xl] [--backend local|tpu] [--images <raw_dir>]
-              blueprint    [--mode clean-room|hybrid] [--preset micro|tiny|s|b|l|xl] [--backend local|tpu] [--json]
+              init         <project_dir> [--name my_model] [--mode clean-room|hybrid] [--preset micro|tiny|s|b|l|xl] [--vae-channels 4|16] [--backend local|tpu] [--images <raw_dir>]
+              blueprint    [--mode clean-room|hybrid] [--preset micro|tiny|s|b|l|xl] [--vae-channels 4|16] [--backend local|tpu] [--json]
               doctor       [--project <dir>] [--python <path>]
               setup-venv   <project_dir> [--python <path>]
               caption      <raw_dir> [--backend wd14|vlm] [--model swinv2|vit|convnext|eva02|auto] [--threshold 0.35] [--endpoint http://127.0.0.1:11434] [--fallback-from-filenames] [--test-image img.png]
               curate       <raw_dir> <shards_dir> [--res 256] [--min-side 128] [--shard-size 1000] [--require-caption] [--json]
               tokenize     <shards_or_raw_dir> <out_tokenizer.json> [--vocab-size 4096]
-              train        <project_dir> [--phase all|vae|precache|dit] [--stage 1|2|3] [--synthetic] [--max-steps N]
-              generate     <project_dir|bundle.safetensors> --prompt "..." [--negative "..."] [--out sample.png] [--steps 28] [--cfg 5.0] [--seed 42]
+              train        <project_dir> [--phase all|vae|precache|dit] [--stage 1|2|3] [--engine auto|native|pytorch] [--synthetic] [--max-steps N] [--no-patch-gan] [--no-aspect-bucket] [--no-latent-cache]
+              generate     <project_dir|bundle.safetensors> --prompt "..." [--negative "..."] [--out sample.png] [--steps 28] [--cfg 5.0] [--res 0] [--width 0] [--height 0] [--seed 42]
               serve        <project_dir|bundle.safetensors> [--host 127.0.0.1] [--port 18810] [--api-key <secret>] [--inference-only]
               package      <project_dir> <out.safetensors> [--precision bf16|fp16|fp32] [--gguf out.gguf] [--quant q8_0|bf16|f16|f32]
               inspect      <model.safetensors|model.gguf> [--json]

@@ -146,6 +146,8 @@ public static class ScratchDitEmitter
             gradient_checkpointing = p.GradientCheckpointing,
             inject_calibration_priors = p.InjectCalibrationPriors,
             smart_augmentations = p.SmartAugmentations,
+            enable_vae_patch_gan = p.EnableVaePatchGan,
+            enable_aspect_bucketing = p.EnableAspectBucketing,
             stages = p.Stages.Select((s, idx) => new
             {
                 stage = idx + 1,
@@ -207,11 +209,13 @@ public static class ScratchDitEmitter
             import random
             import re
             import signal
+            import struct
             import subprocess
             import tarfile
             import time
             from collections import Counter, OrderedDict
             from dataclasses import asdict, dataclass
+            from datetime import datetime, timezone
             from pathlib import Path
             from typing import Iterable, List, Optional, Tuple
 
@@ -379,6 +383,25 @@ public static class ScratchDitEmitter
 
                 def count_parameters(self) -> int:
                     return sum(p.numel() for p in self.parameters())
+
+
+            class PatchDiscriminator(nn.Module):
+                '''Lightweight (~94K param) Hinge PatchGAN discriminator matching NativePatchDiscriminator
+                for razor-sharp faces, eyes, skin texture, and fingers during Clean-Room VAE training.'''
+                def __init__(self):
+                    super().__init__()
+                    self.c1 = nn.Conv2d(3, 32, kernel_size=3, stride=2, padding=1)
+                    self.c2 = nn.Conv2d(32, 64, kernel_size=3, stride=2, padding=1)
+                    self.g2 = _gn(64)
+                    self.c3 = nn.Conv2d(64, 128, kernel_size=3, stride=2, padding=1)
+                    self.g3 = _gn(128)
+                    self.head = nn.Conv2d(128, 1, kernel_size=3, stride=1, padding=1)
+
+                def forward(self, x: torch.Tensor) -> torch.Tensor:
+                    h = F.leaky_relu(self.c1(x), 0.2)
+                    h = F.leaky_relu(self.g2(self.c2(h)), 0.2)
+                    h = F.leaky_relu(self.g3(self.c3(h)), 0.2)
+                    return self.head(h)
 
 
             # ==================== CLEAN-ROOM TEXT ENCODER ====================
@@ -695,6 +718,34 @@ public static class ScratchDitEmitter
                     return sum(p.numel() for p in self.parameters())
 
 
+            class PatchDiscriminator(nn.Module):
+                '''Lightweight (~94K param) Hinge PatchGAN discriminator matching NativePatchDiscriminator
+                for razor-sharp faces, eyes, skin texture, and fingers during Clean-Room VAE training.'''
+                def __init__(self):
+                    super().__init__()
+                    self.c1 = nn.Conv2d(3, 32, kernel_size=3, stride=2, padding=1)
+                    self.c2 = nn.Conv2d(32, 64, kernel_size=3, stride=2, padding=1)
+                    self.g2 = _gn(64)
+                    self.c3 = nn.Conv2d(64, 128, kernel_size=3, stride=2, padding=1)
+                    self.g3 = _gn(128)
+                    self.head = nn.Conv2d(128, 1, kernel_size=3, stride=1, padding=1)
+
+                def forward(self, x: torch.Tensor) -> torch.Tensor:
+                    h = F.leaky_relu(self.c1(x), 0.2)
+                    h = F.leaky_relu(self.g2(self.c2(h)), 0.2)
+                    h = F.leaky_relu(self.g3(self.c3(h)), 0.2)
+                    return self.head(h)
+
+
+            def apply_resolution_timestep_shift(t: torch.Tensor, num_tokens: int) -> torch.Tensor:
+                '''SD3 / FLUX resolution-dependent Rectified Flow timestep shift.
+                Identity at <=256 tokens (128px/256px); shifts noise higher at 512px/1024px.'''
+                alpha = min(4.0, max(1.0, math.sqrt(max(256.0, float(num_tokens)) / 256.0)))
+                if alpha <= 1.001:
+                    return t
+                return (alpha * t) / (1.0 + (alpha - 1.0) * t)
+
+
             @torch.no_grad()
             def sample_rectified_flow(model: HavenDiT, shape, cond_embeds, uncond_embeds=None, cond_mask=None, uncond_mask=None, steps=20, cfg_scale=4.5, seed=42):
                 param = next(model.parameters())
@@ -707,7 +758,8 @@ public static class ScratchDitEmitter
                 gen = torch.Generator(device="cpu").manual_seed(seed)
                 x = torch.randn(shape, generator=gen, dtype=torch.float32).to(device=device, dtype=mdtype)
                 amp = device.type == "cuda" and mdtype == torch.float32
-                ts = torch.linspace(1.0, 0.0, steps + 1, device=device, dtype=torch.float32)
+                n_tok = max(1, (shape[2] // model.cfg.patch_size) * (shape[3] // model.cfg.patch_size))
+                ts = apply_resolution_timestep_shift(torch.linspace(1.0, 0.0, steps + 1, device=device, dtype=torch.float32), n_tok)
                 for i in range(steps):
                     tc, dt = ts[i].expand(shape[0]), ts[i] - ts[i + 1]
                     with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=amp):
@@ -937,6 +989,12 @@ public static class ScratchDitEmitter
                 return F.l1_loss(F.conv2d(pg, kx, padding=1), F.conv2d(tg, kx, padding=1)) + F.l1_loss(F.conv2d(pg, ky, padding=1), F.conv2d(tg, ky, padding=1))
 
 
+            def laplacian_freq_loss(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+                kl = torch.tensor([[0.0, -1.0, 0.0], [-1.0, 4.0, -1.0], [0.0, -1.0, 0.0]], device=pred.device, dtype=pred.dtype).view(1, 1, 3, 3)
+                pg, tg = pred.mean(dim=1, keepdim=True), target.mean(dim=1, keepdim=True)
+                return F.l1_loss(F.conv2d(pg, kl, padding=1), F.conv2d(tg, kl, padding=1))
+
+
             def color_tone_loss(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
                 '''Differentiable BT.601 YCbCr chroma + opponent-hue + per-image RGB color-moment loss.
                 Teaches exact color tones, white balance, and saturation without altering model weights.'''
@@ -965,12 +1023,12 @@ public static class ScratchDitEmitter
 
 
             def multiscale_struct_loss(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-                '''2-scale pyramid structural (L1 + MSE + Sobel edge) + BT.601 chroma & color-moment loss.'''
-                base = F.l1_loss(pred, target) + 0.5 * F.mse_loss(pred, target) + 0.2 * sobel_edge_loss(pred, target)
+                '''2-scale pyramid structural (L1 + MSE + Sobel + Laplacian high-freq) + BT.601 chroma & color-moment loss.'''
+                base = F.l1_loss(pred, target) + 0.5 * F.mse_loss(pred, target) + 0.2 * sobel_edge_loss(pred, target) + 0.15 * laplacian_freq_loss(pred, target)
                 if pred.shape[-1] >= 64 and pred.shape[-2] >= 64:
                     p_half = F.avg_pool2d(pred, kernel_size=2, stride=2)
                     t_half = F.avg_pool2d(target, kernel_size=2, stride=2)
-                    base = base + 0.35 * (F.l1_loss(p_half, t_half) + 0.25 * sobel_edge_loss(p_half, t_half))
+                    base = base + 0.35 * (F.l1_loss(p_half, t_half) + 0.25 * sobel_edge_loss(p_half, t_half) + 0.15 * laplacian_freq_loss(p_half, t_half))
                 return base + 0.25 * color_tone_loss(pred, target)
 
 
@@ -1172,32 +1230,199 @@ public static class ScratchDitEmitter
             ])
 
 
-            def _smart_transform_image(im: Image.Image, res: int, py_rng: random.Random, smart_aug: bool = True) -> Tuple[torch.Tensor, bool]:
-                '''Aspect-preserving random pan/crop along the full image extent + 50% horizontal flip when smart_aug=True.'''
+            def _get_aspect_buckets(target_res: int, align: int = 16) -> List[Tuple[int, int]]:
+                align = max(8, align)
+                r = max(align, int(round(target_res / align)) * align)
+                area = float(r * r)
+                seen = set()
+                out: List[Tuple[int, int]] = []
+                for ratio in (1.0, 0.80, 0.75, 0.67, 1.25, 1.33, 1.50):
+                    bw = max(align, int(round(math.sqrt(area * ratio) / align)) * align)
+                    bh = max(align, int(round((area / max(1, bw)) / align)) * align)
+                    if (bw, bh) not in seen:
+                        seen.add((bw, bh))
+                        out.append((bw, bh))
+                if (r, r) not in seen:
+                    out.insert(0, (r, r))
+                return out
+
+
+            def _snap_aspect_bucket(src_w: int, src_h: int, target_res: int, align: int = 16) -> Tuple[int, int]:
+                buckets = _get_aspect_buckets(target_res, align)
+                if src_w <= 0 or src_h <= 0:
+                    return buckets[0]
+                src_ar = float(src_w) / float(src_h)
+                best = buckets[0]
+                best_err = float("inf")
+                for bw, bh in buckets:
+                    err = abs(math.log((float(bw) / float(bh)) / src_ar))
+                    if err < best_err:
+                        best_err = err
+                        best = (bw, bh)
+                return best
+
+
+            def _smart_transform_image(im: Image.Image, res: int, py_rng: random.Random, smart_aug: bool = True, target_w: int = 0, target_h: int = 0, force_flip: bool = False) -> Tuple[torch.Tensor, bool]:
+                '''Area- & aspect-preserving random pan/crop + 50% horizontal flip (supports rectangular aspect buckets).'''
+                tw = target_w if target_w > 0 else res
+                th = target_h if target_h > 0 else res
                 w, h = im.size
                 if w <= 0 or h <= 0:
-                    return torch.zeros(3, res, res, dtype=torch.float32), False
+                    return torch.zeros(3, th, tw, dtype=torch.float32), False
                 scale_jitter = py_rng.uniform(1.0, 1.12) if smart_aug else 1.0
-                target_short = max(res, int(round(res * scale_jitter)))
-                if w <= h:
-                    nw = target_short
-                    nh = max(res, int(round(h * (target_short / float(w)))))
-                else:
-                    nh = target_short
-                    nw = max(res, int(round(w * (target_short / float(h)))))
+                scale = max(float(tw) / float(w), float(th) / float(h)) * scale_jitter
+                nw = max(tw, int(round(w * scale)))
+                nh = max(th, int(round(h * scale)))
                 im_r = im.resize((nw, nh), Image.Resampling.BICUBIC)
                 if smart_aug:
-                    x0 = py_rng.randint(0, max(0, nw - res))
-                    y0 = py_rng.randint(0, max(0, nh - res))
+                    x0 = py_rng.randint(0, max(0, nw - tw))
+                    y0 = py_rng.randint(0, max(0, nh - th))
                 else:
-                    x0 = max(0, (nw - res) // 2)
-                    y0 = max(0, (nh - res) // 2)
-                im_c = im_r.crop((x0, y0, x0 + res, y0 + res))
+                    x0 = max(0, (nw - tw) // 2)
+                    y0 = max(0, (nh - th) // 2)
+                im_c = im_r.crop((x0, y0, x0 + tw, y0 + th))
                 flipped = False
-                if smart_aug and py_rng.random() < 0.5:
+                if force_flip or (smart_aug and py_rng.random() < 0.5):
                     im_c = im_c.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
                     flipped = True
                 return _TO_TENSOR_NORM(im_c), flipped
+
+
+            # ==================== CROSS-ENGINE CLEAN-ROOM .DFLAT FP16 LATENT CACHE ====================
+
+            _DFLAT_MAGIC = 0x544C4644
+            _DFLAT_VERSION = 1
+
+
+            def _dflat_cache_dir(out_dir: Path, resolution: int, aspect_bucketing: bool) -> Path:
+                return out_dir / f"latents_cleanroom_{resolution}{'_ar' if aspect_bucketing else ''}"
+
+
+            def _try_load_dflat_manifest(cache_dir: Path, vae_path: Path, resolution: int, aspect_bucketing: bool) -> Optional[dict]:
+                try:
+                    m_path = cache_dir / "manifest.json"
+                    if not m_path.exists() or not vae_path.exists():
+                        return None
+                    raw = json.loads(m_path.read_text(encoding="utf-8"))
+                    m = {k.lower(): v for k, v in raw.items()}
+                    if int(m.get("version", 0)) != _DFLAT_VERSION or int(m.get("totalsamples", 0)) <= 0 or not m.get("shards"):
+                        return None
+                    st = vae_path.stat()
+                    if int(m.get("vaebytes", -1)) != st.st_size:
+                        return None
+                    if int(m.get("resolution", -1)) != resolution or bool(m.get("aspectbucketing", False)) != aspect_bucketing:
+                        return None
+                    mt_str = str(m.get("vaemtimeutc", "")).replace("Z", "+00:00")
+                    if "." in mt_str and "+" in mt_str:
+                        p0, p1 = mt_str.split(".", 1)
+                        frac, tz = p1.split("+", 1)
+                        mt_str = f"{p0}.{frac[:6]}+{tz}"
+                    parsed_ts = datetime.fromisoformat(mt_str).timestamp()
+                    if abs(parsed_ts - st.st_mtime) > 2.0:
+                        return None
+                    for s in m["shards"]:
+                        if not (cache_dir / s).exists():
+                            return None
+                    return m
+                except Exception:
+                    return None
+
+
+            class DflatLatentLoader:
+                '''Constant-RAM random-access .dflat FP16 variational latent loader (byte-compatible with NativeLatentCache.cs).
+                Groups batches by (latH, latW) shape bucket so PyTorch GPU/TPU batches stay 100% uniform.'''
+
+                def __init__(self, cache_dir: Path, manifest: dict, rank: int = 0, world_size: int = 1):
+                    self.cache_dir = cache_dir
+                    self.latent_channels = int(manifest["latentchannels"])
+                    self.scaling_factor = float(manifest.get("scalingfactor", 1.0))
+                    self.has_flip_twins = bool(manifest.get("hasfliptwins", False))
+                    self.shard_paths: List[Path] = []
+                    self.buckets: dict[Tuple[int, int], List[Tuple[int, int, int, int, int, bool]]] = {}
+                    self.total_samples = 0
+
+                    all_shards = list(manifest["shards"])
+                    chosen = all_shards[rank::max(1, world_size)] or all_shards
+                    for s_idx, s_name in enumerate(chosen):
+                        sp = cache_dir / s_name
+                        self.shard_paths.append(sp)
+                        with open(sp, "rb") as f:
+                            hdr = f.read(24)
+                            if len(hdr) < 24:
+                                continue
+                            magic, ver, count, ch, _fl, _res = struct.unpack("<IIiiii", hdr)
+                            if magic != _DFLAT_MAGIC or ver != _DFLAT_VERSION:
+                                continue
+                            for _ in range(count):
+                                rec_off = f.tell()
+                                lh, lw, cap_len, flags = struct.unpack("<HHHH", f.read(8))
+                                has_flip = (flags & 1) != 0
+                                t_bytes = ch * lh * lw * 2
+                                payload = cap_len + t_bytes * (4 if has_flip else 2)
+                                self.buckets.setdefault((lh, lw), []).append((s_idx, rec_off, lh, lw, cap_len, has_flip))
+                                self.total_samples += 1
+                                f.seek(payload, os.SEEK_CUR)
+
+                def iter_batches(self, batch_size: int, seed: int = 42, smart_aug: bool = True):
+                    py_rng = random.Random(seed)
+                    open_files: OrderedDict = OrderedDict()
+                    bucket_keys = [k for k, v in self.buckets.items() if v]
+                    if not bucket_keys:
+                        return
+                    try:
+                        while True:
+                            queues = {}
+                            for bk in bucket_keys:
+                                lst = list(self.buckets[bk])
+                                py_rng.shuffle(lst)
+                                queues[bk] = lst
+                            active = list(bucket_keys)
+                            while active:
+                                weights = [len(queues[bk]) for bk in active]
+                                bk = py_rng.choices(active, weights=weights, k=1)[0]
+                                q = queues[bk]
+                                take = min(batch_size, len(q))
+                                recs = q[:take]
+                                del q[:take]
+                                if not q:
+                                    active.remove(bk)
+                                while len(recs) < batch_size:
+                                    recs.append(py_rng.choice(self.buckets[bk]))
+                                zs, caps = [], []
+                                for s_idx, rec_off, lh, lw, cap_len, has_flip in recs:
+                                    fh = open_files.get(s_idx)
+                                    if fh is None:
+                                        while len(open_files) >= 16:
+                                            _, old_fh = open_files.popitem(last=False)
+                                            try:
+                                                old_fh.close()
+                                            except Exception:
+                                                pass
+                                        fh = open(self.shard_paths[s_idx], "rb")
+                                        open_files[s_idx] = fh
+                                    else:
+                                        open_files.move_to_end(s_idx)
+                                    fh.seek(rec_off + 8)
+                                    cap_raw = fh.read(cap_len) if cap_len > 0 else b""
+                                    cap = cap_raw.decode("utf-8", errors="ignore")
+                                    use_flip = smart_aug and has_flip and (py_rng.random() < 0.5)
+                                    t_bytes = self.latent_channels * lh * lw * 2
+                                    if use_flip:
+                                        fh.seek(t_bytes * 2, os.SEEK_CUR)
+                                    mu_raw = fh.read(t_bytes)
+                                    lv_raw = fh.read(t_bytes)
+                                    mu = torch.frombuffer(bytearray(mu_raw), dtype=torch.float16).float().reshape(self.latent_channels, lh, lw)
+                                    lv = torch.frombuffer(bytearray(lv_raw), dtype=torch.float16).float().reshape(self.latent_channels, lh, lw).clamp(-20.0, 10.0)
+                                    z = (mu + torch.exp(0.5 * lv) * torch.randn_like(mu)) * self.scaling_factor
+                                    zs.append(z)
+                                    caps.append(_augment_caption(cap, use_flip, py_rng, smart_aug=smart_aug))
+                                yield torch.stack(zs, dim=0), caps
+                    finally:
+                        for fh in open_files.values():
+                            try:
+                                fh.close()
+                            except Exception:
+                                pass
 
 
             def _augment_caption(caption: str, flipped: bool, py_rng: random.Random, smart_aug: bool = True) -> str:
@@ -1449,6 +1674,12 @@ public static class ScratchDitEmitter
 
                 inject_calibration = bool(raw_cfg.get("inject_calibration_priors", True)) and not getattr(args, "no_calibration_priors", False)
                 smart_aug = bool(raw_cfg.get("smart_augmentations", True)) and not getattr(args, "no_smart_augment", False)
+                use_patch_gan = bool(raw_cfg.get("enable_vae_patch_gan", True)) and not getattr(args, "no_patch_gan", False)
+                use_aspect_bucket = bool(raw_cfg.get("enable_aspect_bucketing", True)) and not getattr(args, "no_aspect_bucket", False)
+                bucket_align = max(8, vae_cfg.downsample_factor * max(1, int(raw_cfg.get("patch_size", {{p.PatchSize}}))))
+                disc = PatchDiscriminator().to(device) if use_patch_gan else None
+                disc_opt = torch.optim.AdamW(disc.parameters(), lr=base_lr * 0.5, betas=(0.5, 0.99), weight_decay=1e-4) if disc is not None else None
+                disc_start = min(200, max(2, max_steps // 6)) if max_steps >= 12 else max(1, max_steps // 2)
                 aug_rng = random.Random(args.seed + start_step + 1337)
 
                 if start_step == 0:
@@ -1462,10 +1693,12 @@ public static class ScratchDitEmitter
                 vae_save_every = (min(args.save_every, 250) if device.type == "cpu" else min(args.save_every, 1000)) if args.save_every > 0 else 0
                 priors_str = "priors=ON(5%)" if inject_calibration else "priors=OFF"
                 aug_str = "smart_aug=ON" if smart_aug else "smart_aug=OFF"
+                gan_str = f"+PatchGAN@{disc_start}" if use_patch_gan else ""
+                ar_str = "aspect_buckets=ON" if use_aspect_bucket else "aspect_buckets=OFF"
                 if device.type == "cpu":
-                    print(f"[Kernel] Device: CPU (no CUDA GPU) | VAE {model.count_parameters() / 1e6:.1f}M params | res={resolution}px | batch={micro_bs}x{vae_grad_accum} (eff {micro_bs * vae_grad_accum}) | 2-scale+chroma loss | {priors_str} | {aug_str} | auto-checkpoint every {vae_save_every} steps.", flush=True)
+                    print(f"[Kernel] Device: CPU (no CUDA GPU) | VAE {model.count_parameters() / 1e6:.1f}M params ({vae_cfg.latent_channels}-ch) | res={resolution}px | batch={micro_bs}x{vae_grad_accum} (eff {micro_bs * vae_grad_accum}) | 2-scale+Laplacian+chroma{gan_str} | {ar_str} | {priors_str} | {aug_str} | auto-checkpoint every {vae_save_every} steps.", flush=True)
                 else:
-                    print(f"[Kernel] Device: CUDA ({torch.cuda.get_device_name(0)}) | VAE {model.count_parameters() / 1e6:.1f}M params | res={resolution}px | batch={micro_bs}x{vae_grad_accum} (eff {micro_bs * vae_grad_accum}) | 2-scale+chroma loss | {priors_str} | {aug_str} | auto-checkpoint every {vae_save_every} steps.", flush=True)
+                    print(f"[Kernel] Device: CUDA ({torch.cuda.get_device_name(0)}) | VAE {model.count_parameters() / 1e6:.1f}M params ({vae_cfg.latent_channels}-ch) | res={resolution}px | batch={micro_bs}x{vae_grad_accum} (eff {micro_bs * vae_grad_accum}) | 2-scale+Laplacian+chroma{gan_str} | {ar_str} | {priors_str} | {aug_str} | auto-checkpoint every {vae_save_every} steps.", flush=True)
 
                 warmup = min(200, max(10, max_steps // 15))
                 t0 = time.time()
@@ -1477,6 +1710,7 @@ public static class ScratchDitEmitter
                 step = start_step + 1
                 while step <= max_steps:
                     sample_x_chunks, sample_r_chunks = [], []
+                    disc_pairs = []
                     color_stats = None
                     try:
                         lr = cosine_lr(step - 1, max_steps, base_lr, warmup)
@@ -1486,6 +1720,8 @@ public static class ScratchDitEmitter
 
                         want_sample = args.val_every > 0 and (step % args.val_every == 0 or step == max_steps)
                         want_log = (steps_this_run == 0) or (step % log_every == 0) or (step == max_steps) or want_sample
+                        disc_train_active = (disc is not None) and (step >= disc_start)
+                        adv_weight = (0.05 * min(1.0, float(step - disc_start) / float(max(1, min(200, disc_start))))) if (disc is not None and step > disc_start) else 0.0
                         accum_loss = 0.0
                         kl_scale = kl_weight * min(1.0, float(step) / float(max(1, warmup * 2)))
 
@@ -1497,14 +1733,22 @@ public static class ScratchDitEmitter
                                     x = torch.randn(micro_bs, 3, resolution, resolution, device=device).clamp(-1.0, 1.0)
                             else:
                                 decoded = []
+                                allow_bucket = use_aspect_bucket and not want_sample
+                                mb_tw, mb_th = resolution, resolution
+                                bucket_locked = not allow_bucket
                                 while len(decoded) < micro_bs:
-                                    if inject_calibration and not want_sample and aug_rng.random() < 0.05:
+                                    if inject_calibration and not want_sample and not (allow_bucket and bucket_locked and (mb_tw != resolution or mb_th != resolution)) and aug_rng.random() < 0.05:
                                         cal_img, _ = _generate_calibration_sample(resolution, aug_rng, for_dit=False)
                                         decoded.append(cal_img)
+                                        mb_tw, mb_th, bucket_locked = resolution, resolution, True
                                         continue
                                     for b, _ in next(batch_stream):
                                         try:
-                                            t_img, _ = _smart_transform_image(_open_rgb(b), resolution, aug_rng, smart_aug=smart_aug)
+                                            im = _open_rgb(b)
+                                            if not bucket_locked:
+                                                mb_tw, mb_th = _snap_aspect_bucket(im.width, im.height, resolution, bucket_align)
+                                                bucket_locked = True
+                                            t_img, _ = _smart_transform_image(im, resolution, aug_rng, smart_aug=smart_aug, target_w=mb_tw, target_h=mb_th)
                                             decoded.append(t_img)
                                             if len(decoded) >= micro_bs:
                                                 break
@@ -1516,9 +1760,20 @@ public static class ScratchDitEmitter
                             recon, mu, logvar = model(x)
                             r_loss = multiscale_struct_loss(recon, x)
                             kl = -0.5 * torch.mean(1.0 + logvar - mu.pow(2) - logvar.exp())
-                            loss = (r_loss + kl_scale * kl) / float(vae_grad_accum)
+                            g_total = r_loss + kl_scale * kl
+                            if disc is not None and adv_weight > 0.0:
+                                for p_d in disc.parameters():
+                                    p_d.requires_grad_(False)
+                                g_adv = -disc(recon).mean()
+                                g_total = g_total + adv_weight * g_adv
+                                for p_d in disc.parameters():
+                                    p_d.requires_grad_(True)
+                            loss = g_total / float(vae_grad_accum)
                             loss.backward()
                             accum_loss += float(loss.detach().cpu().item())
+
+                            if disc_train_active:
+                                disc_pairs.append((x.detach(), recon.detach()))
 
                             if want_sample and sum(t.shape[0] for t in sample_x_chunks) < 4:
                                 sample_x_chunks.append(x.detach().cpu())
@@ -1527,11 +1782,25 @@ public static class ScratchDitEmitter
                             if want_log and mb_idx == vae_grad_accum - 1:
                                 color_stats = compute_color_telemetry(recon, x)
 
-                            del x, recon, mu, logvar, r_loss, kl, loss
+                            del x, recon, mu, logvar, r_loss, kl, g_total, loss
 
                         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                         opt.step()
                         opt.zero_grad(set_to_none=True)
+
+                        if disc is not None and disc_opt is not None and disc_pairs:
+                            for pg in disc_opt.param_groups:
+                                pg["lr"] = lr * 0.5
+                            disc_opt.zero_grad(set_to_none=True)
+                            for rx, fx in disc_pairs:
+                                d_real = F.relu(1.0 - disc(rx)).mean()
+                                d_fake = F.relu(1.0 + disc(fx)).mean()
+                                (0.5 * (d_real + d_fake) / float(len(disc_pairs))).backward()
+                            torch.nn.utils.clip_grad_norm_(disc.parameters(), 1.0)
+                            disc_opt.step()
+                            disc_opt.zero_grad(set_to_none=True)
+                        disc_pairs.clear()
+
                         steps_this_run += 1
                         last_completed_step = step
                         oom_retries = 0
@@ -1569,6 +1838,7 @@ public static class ScratchDitEmitter
                             raise
                         sample_x_chunks.clear()
                         sample_r_chunks.clear()
+                        disc_pairs.clear()
                         opt.zero_grad(set_to_none=True)
                         gc.collect()
                         if device.type == "cuda":
@@ -1669,13 +1939,37 @@ public static class ScratchDitEmitter
                 ema_model.requires_grad_(False)
 
                 vae, text_enc, ema_text, tokenizer, text_cfg = None, None, None, None, None
-                clean_stream, val_prompts = None, []
+                clean_stream, dflat_stream, val_prompts = None, None, []
                 inject_calibration = bool(raw_cfg.get("inject_calibration_priors", True)) and not getattr(args, "no_calibration_priors", False)
                 smart_aug = bool(raw_cfg.get("smart_augmentations", True)) and not getattr(args, "no_smart_augment", False)
+                use_aspect_bucket = bool(raw_cfg.get("enable_aspect_bucketing", True)) and not getattr(args, "no_aspect_bucket", False)
+                use_latent_cache = not getattr(args, "no_latent_cache", False)
+                bucket_align = max(8, vae_down * max(1, cfg.patch_size))
                 aug_rng = random.Random(args.seed + start_step + rank * 997 + 4242)
                 if is_cleanroom and not args.synthetic:
+                    vae_path = Path(args.vae_path) if args.vae_path else (out_dir / f"{model_name}_vae.safetensors")
+                    if not vae_path.exists():
+                        raise RuntimeError(f"Clean-Room VAE not found at {vae_path}. Run --phase vae first!")
+                    with safe_open(str(vae_path), framework="pt", device="cpu") as f:
+                        vmeta = f.metadata() or {}
+                    vae = CleanRoomVAE(CleanRoomVAEConfig.from_dict(json.loads(vmeta.get("haven_vae.config_json", "{}")))).to(device=device, dtype=torch.float32).eval()
+                    vae.load_state_dict(load_file(str(vae_path), device="cpu"), strict=True)
+                    vae.requires_grad_(False)
+                    vae_down = vae.cfg.downsample_factor
+                    bucket_align = max(8, vae_down * max(1, cfg.patch_size))
+
+                    if use_latent_cache:
+                        cdir = _dflat_cache_dir(out_dir, resolution, use_aspect_bucket)
+                        cman = _try_load_dflat_manifest(cdir, vae_path, resolution, use_aspect_bucket)
+                        if cman is not None and int(cman.get("latentchannels", 0)) == cfg.latent_channels:
+                            dflat_loader = DflatLatentLoader(cdir, cman, rank=rank, world_size=world_size)
+                            if dflat_loader.total_samples > 0:
+                                dflat_stream = iter(dflat_loader.iter_batches(batch_size, seed=args.seed + start_step + rank * 997, smart_aug=smart_aug))
+                                if rank == 0:
+                                    print(f"[DiT S{args.stage}] Mounted FP16 .dflat latent cache ({dflat_loader.total_samples:,} samples, flips={'ON' if dflat_loader.has_flip_twins else 'OFF'}) — skipping image decode + VAE encode every step!", flush=True)
+
                     clean_loader = StreamingSampleLoader(args.shards_dir, args.raw_dir, rank=rank, world_size=world_size)
-                    if not clean_loader.has_data():
+                    if dflat_stream is None and not clean_loader.has_data():
                         raise RuntimeError("No training images found in --shards-dir or --raw-dir.")
                     tok_path = out_dir / "tokenizer.json"
                     if tok_path.exists():
@@ -1689,16 +1983,8 @@ public static class ScratchDitEmitter
                             tmp_t.replace(tok_path)
                         if is_tpu:
                             xm.rendezvous("tokenizer_ready")
-                    clean_stream = iter(clean_loader.iter_batches(batch_size, seed=args.seed + rank * 997))
-
-                    vae_path = Path(args.vae_path) if args.vae_path else (out_dir / f"{model_name}_vae.safetensors")
-                    if not vae_path.exists():
-                        raise RuntimeError(f"Clean-Room VAE not found at {vae_path}. Run --phase vae first!")
-                    with safe_open(str(vae_path), framework="pt", device="cpu") as f:
-                        vmeta = f.metadata() or {}
-                    vae = CleanRoomVAE(CleanRoomVAEConfig.from_dict(json.loads(vmeta.get("haven_vae.config_json", "{}")))).to(device=device, dtype=torch.float32).eval()
-                    vae.load_state_dict(load_file(str(vae_path), device="cpu"), strict=True)
-                    vae.requires_grad_(False)
+                    if dflat_stream is None:
+                        clean_stream = iter(clean_loader.iter_batches(batch_size, seed=args.seed + rank * 997))
 
                     text_cfg = CleanRoomTextConfig(vocab_size=len(tokenizer.vocab), hidden_dim=int(raw_cfg.get("cleanroom_text_dim", {{p.CleanRoomTextDim}})), depth=int(raw_cfg.get("cleanroom_text_depth", {{p.CleanRoomTextDepth}})), num_heads=int(raw_cfg.get("cleanroom_text_heads", {{p.CleanRoomTextHeads}})), max_tokens=cfg.max_text_tokens)
                     text_enc = CleanRoomTextEncoder(text_cfg).to(device=device, dtype=torch.float32)
@@ -1708,7 +1994,7 @@ public static class ScratchDitEmitter
                             text_enc.load_state_dict(load_file(str(rtxt), device="cpu"), strict=False)
                     ema_text = copy.deepcopy(text_enc).eval()
                     ema_text.requires_grad_(False)
-                    val_prompts = [args.val_prompt] if args.val_prompt else clean_loader.sample_captions(4)
+                    val_prompts = [args.val_prompt] if args.val_prompt else (clean_loader.sample_captions(4) if clean_loader.has_data() else [])
                     while len(val_prompts) < 4:
                         val_prompts.append(val_prompts[0] if val_prompts else "training sample")
 
@@ -1767,28 +2053,40 @@ public static class ScratchDitEmitter
                                 x0 = torch.randn(batch_size, cfg.latent_channels, lat_side, lat_side, device=device, dtype=param_dtype)
                                 txt = torch.randn(batch_size, cfg.max_text_tokens, cfg.text_dim, device=device, dtype=param_dtype)
                                 msk = torch.ones(batch_size, cfg.max_text_tokens, device=device, dtype=torch.bool)
-                            elif is_cleanroom and vae is not None and text_enc is not None and tokenizer is not None and clean_stream is not None:
-                                px_list, cap_list = [], []
-                                while len(px_list) < batch_size:
-                                    if inject_calibration and aug_rng.random() < 0.03:
-                                        cal_img, cal_cap = _generate_calibration_sample(resolution, aug_rng, for_dit=True)
-                                        px_list.append(cal_img)
-                                        cap_list.append(cal_cap)
-                                        continue
-                                    for b, c in next(clean_stream):
-                                        try:
-                                            t_img, flipped = _smart_transform_image(_open_rgb(b), resolution, aug_rng, smart_aug=smart_aug)
-                                            px_list.append(t_img)
-                                            cap_list.append(_augment_caption(c, flipped, aug_rng, smart_aug=smart_aug))
-                                            if len(px_list) >= batch_size:
-                                                break
-                                        except Exception:
+                            elif is_cleanroom and vae is not None and text_enc is not None and tokenizer is not None and (dflat_stream is not None or clean_stream is not None):
+                                if dflat_stream is not None and not (inject_calibration and aug_rng.random() < 0.03):
+                                    z_cpu, cap_list = next(dflat_stream)
+                                    x0 = z_cpu.to(device=device, dtype=param_dtype)
+                                    del z_cpu
+                                else:
+                                    px_list, cap_list = [], []
+                                    mb_tw, mb_th = resolution, resolution
+                                    bucket_locked = (not use_aspect_bucket) or (dflat_stream is not None)
+                                    while len(px_list) < batch_size:
+                                        if dflat_stream is not None or (inject_calibration and not (use_aspect_bucket and bucket_locked and (mb_tw != resolution or mb_th != resolution)) and aug_rng.random() < 0.03):
+                                            cal_img, cal_cap = _generate_calibration_sample(resolution, aug_rng, for_dit=True)
+                                            px_list.append(cal_img)
+                                            cap_list.append(cal_cap)
+                                            mb_tw, mb_th, bucket_locked = resolution, resolution, True
                                             continue
-                                px = torch.stack(px_list).to(device=device, dtype=torch.float32)
-                                del px_list
-                                with torch.no_grad():
-                                    x0 = vae.encode(px, sample=True).to(dtype=param_dtype)
-                                del px
+                                        for b, c in next(clean_stream):
+                                            try:
+                                                im = _open_rgb(b)
+                                                if not bucket_locked:
+                                                    mb_tw, mb_th = _snap_aspect_bucket(im.width, im.height, resolution, bucket_align)
+                                                    bucket_locked = True
+                                                t_img, flipped = _smart_transform_image(im, resolution, aug_rng, smart_aug=smart_aug, target_w=mb_tw, target_h=mb_th)
+                                                px_list.append(t_img)
+                                                cap_list.append(_augment_caption(c, flipped, aug_rng, smart_aug=smart_aug))
+                                                if len(px_list) >= batch_size:
+                                                    break
+                                            except Exception:
+                                                continue
+                                    px = torch.stack(px_list).to(device=device, dtype=torch.float32)
+                                    del px_list
+                                    with torch.no_grad():
+                                        x0 = vae.encode(px, sample=True).to(dtype=param_dtype)
+                                    del px
                                 ids, msk = tokenizer.encode_batch(cap_list, cfg.max_text_tokens)
                                 del cap_list
                                 ids, msk = ids.to(device), msk.to(device)
@@ -1804,7 +2102,9 @@ public static class ScratchDitEmitter
                                 txt[drop] = 0
                                 msk[drop] = False
 
-                            t = torch.sigmoid(torch.randn(x0.shape[0], device=device, dtype=torch.float32) * {{lnStd}} + {{lnMean}}).clamp(1e-4, 1.0 - 1e-4)
+                            t_raw = torch.sigmoid(torch.randn(x0.shape[0], device=device, dtype=torch.float32) * {{lnStd}} + {{lnMean}}).clamp(1e-4, 1.0 - 1e-4)
+                            n_tok = max(1, (x0.shape[2] // cfg.patch_size) * (x0.shape[3] // cfg.patch_size))
+                            t = apply_resolution_timestep_shift(t_raw, n_tok)
                             tv = t.view(-1, 1, 1, 1)
                             eps = torch.randn_like(x0, dtype=torch.float32)
                             x_t = ((1.0 - tv) * x0.float() + tv * eps).to(param_dtype)
@@ -1942,11 +2242,126 @@ public static class ScratchDitEmitter
             # ==================== HYBRID PRECACHE & GENERATE ====================
 
             @torch.no_grad()
+            def _run_cleanroom_dflat_precache(args, raw_cfg: dict) -> None:
+                model_name = raw_cfg.get("model_name", "{{p.ModelName}}")
+                out_dir = Path(args.output_dir)
+                vae_path = Path(args.vae_path) if args.vae_path else (out_dir / f"{model_name}_vae.safetensors")
+                if not vae_path.exists():
+                    raise RuntimeError(f"Clean-Room VAE not found at {vae_path}. Run --phase vae first!")
+                with safe_open(str(vae_path), framework="pt", device="cpu") as f:
+                    vmeta = f.metadata() or {}
+                vcfg = CleanRoomVAEConfig.from_dict(json.loads(vmeta.get("haven_vae.config_json", "{}")))
+                device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+                vae = CleanRoomVAE(vcfg).to(device=device, dtype=torch.float32).eval()
+                vae.load_state_dict(load_file(str(vae_path), device="cpu"), strict=True)
+
+                res = args.resolution or int((raw_cfg.get("stages") or [{"resolution": {{defaultRes}}}])[0]["resolution"])
+                use_ar = bool(raw_cfg.get("enable_aspect_bucketing", True)) and not getattr(args, "no_aspect_bucket", False)
+                include_flips = bool(raw_cfg.get("smart_augmentations", True)) and not getattr(args, "no_smart_augment", False)
+                align = max(8, vcfg.downsample_factor * max(1, int(raw_cfg.get("patch_size", {{p.PatchSize}}))))
+                cache_dir = Path(args.latents_dir) if args.latents_dir else _dflat_cache_dir(out_dir, res, use_ar)
+                cache_dir.mkdir(parents=True, exist_ok=True)
+
+                loader = StreamingSampleLoader(args.shards_dir, args.raw_dir)
+                if not loader.has_data():
+                    raise RuntimeError("No training images found in --shards-dir or --raw-dir.")
+                total_target = len(loader.tar_index) if loader.tar_index else len(loader.raw_files)
+                emit_event({"event": "start", "phase": "precache", "params": vae.count_parameters(), "total_steps": total_target, "resolution": res, "step": 0})
+                print(f"[Precache PyTorch] Encoding {total_target:,} images -> FP16 .dflat ({vcfg.latent_channels}-ch, res={res}px, aspect_bucket={use_ar}, flip_twins={include_flips})...", flush=True)
+
+                shard_records = []
+                shard_names: List[str] = []
+                bucket_counts: dict[str, int] = {}
+                shard_idx, encoded = 0, 0
+                py_rng = random.Random(42)
+                t0 = time.time()
+
+                def _tensor_f16_bytes(t: torch.Tensor) -> bytes:
+                    return bytes(t.detach().to("cpu", dtype=torch.float16).contiguous().untyped_storage())
+
+                def _flush_dflat():
+                    nonlocal shard_idx
+                    if not shard_records:
+                        return
+                    s_name = f"shard_{shard_idx:06d}.dflat"
+                    s_path = cache_dir / s_name
+                    tmp_path = s_path.with_suffix(".dflat.tmp")
+                    with open(tmp_path, "wb") as f:
+                        f.write(struct.pack("<IIiiii", _DFLAT_MAGIC, _DFLAT_VERSION, len(shard_records), vcfg.latent_channels, 1 if include_flips else 0, 0))
+                        for lh, lw, cap_b, mu_b, lv_b, muf_b, lvf_b in shard_records:
+                            f.write(struct.pack("<HHHH", lh, lw, len(cap_b), 1 if muf_b is not None else 0))
+                            f.write(cap_b)
+                            f.write(mu_b)
+                            f.write(lv_b)
+                            if muf_b is not None and lvf_b is not None:
+                                f.write(muf_b)
+                                f.write(lvf_b)
+                    tmp_path.replace(s_path)
+                    shard_names.append(s_name)
+                    shard_records.clear()
+                    shard_idx += 1
+
+                for raw_bytes, caption in loader.iter_once():
+                    try:
+                        im = _open_rgb(raw_bytes)
+                        bw, bh = _snap_aspect_bucket(im.width, im.height, res, align) if use_ar else (res, res)
+                        t_norm, _ = _smart_transform_image(im, res, py_rng, smart_aug=False, target_w=bw, target_h=bh, force_flip=False)
+                        mu, lv = vae.encode_moments(t_norm.unsqueeze(0).to(device))
+                        lh, lw = int(mu.shape[2]), int(mu.shape[3])
+                        mu_b, lv_b = _tensor_f16_bytes(mu[0]), _tensor_f16_bytes(lv[0])
+                        muf_b, lvf_b = None, None
+                        if include_flips:
+                            t_flip, _ = _smart_transform_image(im, res, py_rng, smart_aug=False, target_w=bw, target_h=bh, force_flip=True)
+                            muf, lvf = vae.encode_moments(t_flip.unsqueeze(0).to(device))
+                            muf_b, lvf_b = _tensor_f16_bytes(muf[0]), _tensor_f16_bytes(lvf[0])
+                        cap_b = (caption or "").encode("utf-8")[:65535]
+                        shard_records.append((lh, lw, cap_b, mu_b, lv_b, muf_b, lvf_b))
+                        bkey = f"{bw}x{bh}"
+                        bucket_counts[bkey] = bucket_counts.get(bkey, 0) + 1
+                        encoded += 1
+                        if len(shard_records) >= 2048:
+                            _flush_dflat()
+                        if encoded == 1 or encoded % 25 == 0 or encoded == total_target:
+                            ips = round(encoded / max(1e-3, time.time() - t0), 2)
+                            emit_event({"event": "step", "phase": "precache", "stage": 0, "step": encoded, "total_steps": total_target, "steps_per_sec": ips})
+                    except Exception:
+                        continue
+
+                _flush_dflat()
+                st = vae_path.stat()
+                manifest = {
+                    "Version": _DFLAT_VERSION,
+                    "VaeFile": vae_path.name,
+                    "VaeBytes": st.st_size,
+                    "VaeMtimeUtc": datetime.fromtimestamp(st.st_mtime, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f0Z"),
+                    "Resolution": res,
+                    "LatentChannels": vcfg.latent_channels,
+                    "DownsampleFactor": vcfg.downsample_factor,
+                    "ScalingFactor": float(vcfg.scaling_factor),
+                    "AspectBucketing": use_ar,
+                    "HasFlipTwins": include_flips,
+                    "TotalSamples": encoded,
+                    "Shards": shard_names,
+                    "BucketCounts": bucket_counts,
+                }
+                m_path = cache_dir / "manifest.json"
+                m_tmp = m_path.with_suffix(".json.tmp")
+                m_tmp.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+                m_tmp.replace(m_path)
+                print(f"[Precache PyTorch] Complete: {encoded:,} latents in {len(shard_names)} .dflat shard(s).", flush=True)
+                emit_event({"event": "done", "phase": "precache", "step": encoded, "total_steps": total_target, "checkpoint": str(m_path.resolve())})
+
+
+            @torch.no_grad()
             def run_phase_precache(args) -> None:
+                raw_cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
+                if raw_cfg.get("mode", "CleanRoomScratch") == "CleanRoomScratch":
+                    _run_cleanroom_dflat_precache(args, raw_cfg)
+                    return
+
                 from diffusers import AutoencoderKL
                 from transformers import AutoTokenizer, CLIPTextModel, T5EncoderModel
 
-                raw_cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
                 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
                 res = args.resolution or 256
                 out_dir = Path(args.latents_dir or f"./latents_{res}")
@@ -2019,14 +2434,21 @@ public static class ScratchDitEmitter
                 dit.load_state_dict(load_file(str(dit_path), device="cpu"), strict=True)
 
                 res = args.resolution or int((raw_cfg.get("stages") or [{"resolution": 256}])[-1]["resolution"])
-                lat_side = max(dcfg.patch_size, res // 8)
+                req_w = args.width if getattr(args, "width", 0) > 0 else res
+                req_h = args.height if getattr(args, "height", 0) > 0 else res
+                lat_w = max(dcfg.patch_size, req_w // 8)
+                lat_h = max(dcfg.patch_size, req_h // 8)
+                if lat_w % dcfg.patch_size != 0:
+                    lat_w = ((lat_w + dcfg.patch_size - 1) // dcfg.patch_size) * dcfg.patch_size
+                if lat_h % dcfg.patch_size != 0:
+                    lat_h = ((lat_h + dcfg.patch_size - 1) // dcfg.patch_size) * dcfg.patch_size
                 tok = AutoTokenizer.from_pretrained(raw_cfg["text_encoder_repo"])
                 te = (CLIPTextModel if raw_cfg.get("text_encoder_kind") == "ClipL" else T5EncoderModel).from_pretrained(raw_cfg["text_encoder_repo"]).eval().to(device=device, dtype=dtype)
                 ct = tok([args.prompt], padding="max_length", truncation=True, max_length=dcfg.max_text_tokens, return_tensors="pt")
                 ut = tok([args.negative], padding="max_length", truncation=True, max_length=dcfg.max_text_tokens, return_tensors="pt")
                 cond = te(input_ids=ct.input_ids.to(device), attention_mask=ct.attention_mask.to(device)).last_hidden_state.to(dtype=dtype)
                 uncond = te(input_ids=ut.input_ids.to(device), attention_mask=ut.attention_mask.to(device)).last_hidden_state.to(dtype=dtype)
-                lat = sample_rectified_flow(dit, (1, dcfg.latent_channels, lat_side, lat_side), cond, uncond, ct.attention_mask.bool().to(device), ut.attention_mask.bool().to(device), steps=args.steps, cfg_scale=args.cfg, seed=args.seed)
+                lat = sample_rectified_flow(dit, (1, dcfg.latent_channels, lat_h, lat_w), cond, uncond, ct.attention_mask.bool().to(device), ut.attention_mask.bool().to(device), steps=args.steps, cfg_scale=args.cfg, seed=args.seed)
 
                 vk = {"subfolder": raw_cfg["vae_subfolder"]} if raw_cfg.get("vae_subfolder") else {}
                 vae = AutoencoderKL.from_pretrained(raw_cfg["vae_repo"], **vk).eval().to(device=device, dtype=torch.float32)
@@ -2058,6 +2480,8 @@ public static class ScratchDitEmitter
                 p.add_argument("--stage", type=int, default=1)
                 p.add_argument("--resume-from", default="")
                 p.add_argument("--resolution", type=int, default=0)
+                p.add_argument("--width", type=int, default=0)
+                p.add_argument("--height", type=int, default=0)
                 p.add_argument("--max-steps", type=int, default=0)
                 p.add_argument("--batch-size", type=int, default=0)
                 p.add_argument("--grad-accum", type=int, default=0)
@@ -2074,6 +2498,9 @@ public static class ScratchDitEmitter
                 p.add_argument("--seed", type=int, default=42)
                 p.add_argument("--no-calibration-priors", action="store_true")
                 p.add_argument("--no-smart-augment", action="store_true")
+                p.add_argument("--no-patch-gan", action="store_true")
+                p.add_argument("--no-aspect-bucket", action="store_true")
+                p.add_argument("--no-latent-cache", action="store_true")
                 p.add_argument("--synthetic", action="store_true")
                 args = p.parse_args()
 

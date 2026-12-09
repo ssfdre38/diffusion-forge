@@ -41,6 +41,9 @@ public static class TestRunner
             Test("NativeAutogradFiniteDifferenceGradientChecks", TestNativeAutogradGradients);
             Test("NativeImageDecoderAndLiveOnnxWd14ZeroPython", () => TestNativeImageDecoderAndWd14Async(tempRoot).GetAwaiter().GetResult());
             Test("NativeScratchTrainerZeroPythonEndToEndAndGenerateAndPackage", () => TestNativeScratchTrainerEndToEndAsync(tempRoot).GetAwaiter().GetResult());
+            Test("NativeGpuComputeProbeAndSpirvBytecodeValidation", TestNativeGpuComputeAndSpirv);
+            Test("NativePatchGanLaplacianTimestepShiftAndAspectBuckets", TestPatchGanLaplacianShiftAndBuckets);
+            Test("CleanRoom16ChVaeLatentPrecacheAspectBucketEndToEnd", () => TestCleanRoom16ChPrecacheAspectBucketEndToEndAsync(tempRoot).GetAwaiter().GetResult());
         }
         finally
         {
@@ -1278,6 +1281,308 @@ public static class TestRunner
         var bundleProbe = DatasetFoundry.ProbeImageFile(genFromBundle);
         Assert(bundleProbe.IsStaticImage && bundleProbe.Width == 32 && bundleProbe.Height == 32,
             "Failed to generate image from packaged HavenBundle");
+    }
+
+    private static void TestNativeGpuComputeAndSpirv()
+    {
+        // 1. Native GPU probe must succeed cleanly on any machine (GPU or headless CPU server)
+        var info = NativeGpuCompute.Probe();
+        Assert(!string.IsNullOrWhiteSpace(info.DeviceName), "NativeGpuCompute.Probe() returned empty device name");
+        Console.WriteLine($"    [NativeGpuCompute] Detected: {info.Kind} | {info.DeviceName} ({info.DriverDetail})");
+
+        // 2. Validate emitted SPIR-V 1.3 SGEMM compute shader binary structure across all 3 modes (NN, NT, TN)
+        for (int mode = 0; mode <= 2; mode++)
+        {
+            uint[] spirv = NativeGpuCompute.SpirvSgemmBuilder.BuildSgemmComputeShader(mode);
+            Assert(spirv.Length >= 80, $"SPIR-V mode {mode} too short ({spirv.Length} words)");
+            Assert(spirv[0] == NativeGpuCompute.SpirvSgemmBuilder.SpirvMagic, $"SPIR-V mode {mode} bad magic: 0x{spirv[0]:X8}");
+            Assert(spirv[1] == 0x00010300u, $"SPIR-V mode {mode} expected version 1.3, got 0x{spirv[1]:X8}");
+            Assert(spirv[3] >= 50, $"SPIR-V mode {mode} suspicious ID bound {spirv[3]}");
+            Assert(spirv[4] == 0u, $"SPIR-V mode {mode} schema word must be 0");
+
+            // Walk every SPIR-V instruction word-by-word and verify exact framing + required opcodes
+            bool sawCapabilityShader = false, sawEntryPointGlCompute = false, sawFuncEnd = false;
+            int pos = 5;
+            while (pos < spirv.Length)
+            {
+                uint word = spirv[pos];
+                int wc = (int)(word >> 16);
+                ushort op = (ushort)(word & 0xFFFFu);
+                Assert(wc >= 1 && pos + wc <= spirv.Length, $"SPIR-V mode {mode} corrupted instruction framing at word {pos} (wc={wc}, len={spirv.Length})");
+                if (op == 17 && wc >= 2 && spirv[pos + 1] == 1) sawCapabilityShader = true; // OpCapability Shader
+                if (op == 15 && wc >= 3 && spirv[pos + 1] == 5) sawEntryPointGlCompute = true; // OpEntryPoint GLCompute
+                if (op == 56) sawFuncEnd = true; // OpFunctionEnd
+                pos += wc;
+            }
+            Assert(pos == spirv.Length, $"SPIR-V mode {mode} did not terminate on exact word boundary");
+            Assert(sawCapabilityShader && sawEntryPointGlCompute && sawFuncEnd,
+                $"SPIR-V mode {mode} missing required ops (shader={sawCapabilityShader}, glCompute={sawEntryPointGlCompute}, fnEnd={sawFuncEnd})");
+        }
+    }
+
+    private static void TestPatchGanLaplacianShiftAndBuckets()
+    {
+        var rng = new Random(2026);
+        float[] RandArr(int n, float scale = 0.5f)
+        {
+            float[] a = new float[n];
+            for (int i = 0; i < n; i++) a[i] = (float)(rng.NextDouble() * 2.0 - 1.0) * scale;
+            return a;
+        }
+
+        void CheckGrad(string label, float[] targetArr, float[] analGrad, Func<double> evalScalar, float eps = 1e-3f, double maxRel = 3e-2, double absTol = 2e-3)
+        {
+            int stride = Math.Max(1, targetArr.Length / 10);
+            for (int idx = 0; idx < targetArr.Length; idx += stride)
+            {
+                float orig = targetArr[idx];
+                targetArr[idx] = orig + eps;
+                double fPlus = evalScalar();
+                targetArr[idx] = orig - eps;
+                double fMinus = evalScalar();
+                targetArr[idx] = orig;
+
+                double num = (fPlus - fMinus) / (2.0 * eps);
+                double ana = analGrad[idx];
+                double err = Math.Abs(num - ana);
+                double denom = Math.Max(1.0, Math.Max(Math.Abs(num), Math.Abs(ana)));
+                Assert(err <= absTol || (err / denom) <= maxRel,
+                    $"{label}[{idx}] grad mismatch: analytical={ana:G6}, numerical={num:G6}, err={err:G4}");
+            }
+        }
+
+        // 1. LeakyReLU finite-difference gradient check
+        {
+            float[] x = [-0.8f, -0.25f, 0.3f, 0.9f, -1.2f, 0.15f];
+            float[] proj = RandArr(x.Length);
+            float[] dX = NativeAutogradMath.LeakyReluBackward(x, proj, 0.2f);
+            double Eval()
+            {
+                float[] y = NativeAutogradMath.LeakyReluForward(x, 0.2f);
+                return Enumerable.Range(0, y.Length).Sum(i => (double)y[i] * proj[i]);
+            }
+            CheckGrad("LeakyRelu.dX", x, dX, Eval, eps: 1e-3f);
+        }
+
+        // 2. NativePatchDiscriminator Generator adversarial gradient & D.Parameters.Grad isolation
+        {
+            var disc = new NativePatchDiscriminator(seed: 99);
+            int h = 16, w = 16;
+            float[] fake = RandArr(3 * h * w, 0.5f);
+            float[] real = RandArr(3 * h * w, 0.5f);
+
+            // Seed D.Grad with a sentinel and verify GeneratorAdversarialForwardBackward leaves it untouched!
+            disc.ZeroGrad();
+            disc.Parameters[0].Grad[0] = 7.25f;
+            float advW = 0.05f;
+            _ = disc.GeneratorAdversarialForwardBackward(fake, h, w, advW, gradScale: 1.0f, out float[] dFake);
+            Assert(MathF.Abs(disc.Parameters[0].Grad[0] - 7.25f) < 1e-6f && disc.Parameters[1].Grad.All(v => v == 0f),
+                "GeneratorAdversarialForwardBackward must not mutate discriminator parameter gradients!");
+
+            double EvalGenAdv()
+            {
+                float[] logits = disc.Forward(fake, h, w, out _);
+                return advW * (-logits.Average());
+            }
+            CheckGrad("PatchGAN.GenAdv.dFake", fake, dFake, EvalGenAdv, eps: 1e-3f, maxRel: 4e-2, absTol: 2e-3);
+
+            // Verify Hinge discriminator parameter gradients numerically
+            disc.ZeroGrad();
+            disc.HingeDiscriminatorStepBackward(real, fake, h, w, gradScale: 1.0f);
+            double EvalHinge()
+            {
+                float[] rl = disc.Forward(real, h, w, out _);
+                float[] fl = disc.Forward(fake, h, w, out _);
+                double rL = rl.Average(v => Math.Max(0.0, 1.0 - v));
+                double fL = fl.Average(v => Math.Max(0.0, 1.0 + v));
+                return 0.5 * (rL + fL);
+            }
+            var headW = disc.Parameters.First(p => p.Name == "disc.head.weight");
+            var c1W = disc.Parameters.First(p => p.Name == "disc.c1.weight");
+            CheckGrad("PatchGAN.Hinge.headW", headW.Data, (float[])headW.Grad.Clone(), EvalHinge, eps: 1e-3f, maxRel: 4e-2, absTol: 2e-3);
+            CheckGrad("PatchGAN.Hinge.c1W", c1W.Data, (float[])c1W.Grad.Clone(), EvalHinge, eps: 1e-3f, maxRel: 4e-2, absTol: 2e-3);
+        }
+
+        // 3. SD3 / FLUX Resolution-Dependent Timestep Shift invariants
+        {
+            Assert(MathF.Abs(NativeAutogradMath.ApplyResolutionTimestepShift(0.5f, 64) - 0.5f) < 1e-6f, "Shift should be identity at 64 tokens");
+            Assert(MathF.Abs(NativeAutogradMath.ApplyResolutionTimestepShift(0.5f, 256) - 0.5f) < 1e-6f, "Shift should be identity at 256 tokens");
+            float s1024 = NativeAutogradMath.ApplyResolutionTimestepShift(0.5f, 1024); // alpha=2 -> 2*0.5/(1+0.5) = 0.6667
+            float s4096 = NativeAutogradMath.ApplyResolutionTimestepShift(0.5f, 4096); // alpha=4 -> 4*0.5/(1+1.5) = 0.8000
+            Assert(MathF.Abs(s1024 - (2f / 3f)) < 1e-4f, $"Expected 0.6667 at 1024 tokens, got {s1024}");
+            Assert(MathF.Abs(s4096 - 0.8f) < 1e-4f, $"Expected 0.8000 at 4096 tokens, got {s4096}");
+            float prev = -1f;
+            for (int i = 0; i <= 20; i++)
+            {
+                float cur = NativeAutogradMath.ApplyResolutionTimestepShift(i / 20f, 1024);
+                Assert(cur > prev, $"Timestep shift must be strictly monotonic ({prev} -> {cur})");
+                prev = cur;
+            }
+        }
+
+        // 4. Area-preserving multi-aspect buckets + 16-ch Clean-Room preset check
+        {
+            var buckets = NativeImageDecoder.GetAspectBuckets(512, align: 16);
+            Assert(buckets.Length >= 5, $"Expected >=5 aspect buckets at 512px, got {buckets.Length}");
+            foreach (var (bw, bh) in buckets)
+                Assert(bw % 16 == 0 && bh % 16 == 0, $"Aspect bucket {bw}x{bh} not aligned to 16");
+            var (pw, ph) = NativeImageDecoder.SnapToAspectBucket(600, 900, 512, align: 16);
+            Assert(ph > pw, $"Portrait 600x900 should snap to portrait bucket, got {pw}x{ph}");
+            var (lw, lh) = NativeImageDecoder.SnapToAspectBucket(1200, 800, 512, align: 16);
+            Assert(lw > lh, $"Landscape 1200x800 should snap to landscape bucket, got {lw}x{lh}");
+
+            var p16 = DitBlueprint.CreatePreset(DitPreset.Small, FoundryMode.CleanRoomScratch, ComputeTarget.LocalGpuOrCpu, "cr16_test", cleanRoomVaeChannels: 16);
+            Assert(p16.LatentChannels == 16 && p16.EnableVaePatchGan && p16.EnableAspectBucketing, "16-ch Clean-Room preset flags invalid");
+        }
+    }
+
+    private static async Task TestCleanRoom16ChPrecacheAspectBucketEndToEndAsync(string root)
+    {
+        string projDir = Path.Combine(root, "cr16_precache_ar_proj");
+        string rawDir = Path.Combine(root, "cr16_raw");
+        string shardsDir = Path.Combine(projDir, "shards");
+        Directory.CreateDirectory(rawDir);
+
+        // 1. Create 6 mixed aspect-ratio synthetic PNGs (2 portrait 48x64, 2 landscape 64x48, 2 square 64x64)
+        var rng = new Random(9876);
+        (int W, int H, string Cap)[] specs =
+        [
+            (48, 64, "tall portrait crimson sphere on cobalt background"),
+            (48, 64, "vertical portrait golden gradient with crisp edges"),
+            (64, 48, "wide landscape emerald stripes on ivory background"),
+            (64, 48, "horizontal landscape rainbow spectrum gradient"),
+            (64, 64, "square centered cyan circle on navy background"),
+            (64, 64, "square high contrast checkerboard pattern")
+        ];
+        for (int i = 0; i < specs.Length; i++)
+        {
+            var (w, h, cap) = specs[i];
+            byte[] rgb = new byte[w * h * 3];
+            for (int y = 0; y < h; y++)
+                for (int x = 0; x < w; x++)
+                {
+                    int o = (y * w + x) * 3;
+                    rgb[o + 0] = (byte)Math.Clamp((x * 255) / Math.Max(1, w - 1), 0, 255);
+                    rgb[o + 1] = (byte)Math.Clamp((y * 255) / Math.Max(1, h - 1), 0, 255);
+                    rgb[o + 2] = (byte)((i * 40 + 60) & 255);
+                }
+            string imgPath = Path.Combine(rawDir, $"ar_{i:D2}.png");
+            NativePngWriter.WriteRgbPng(imgPath, w, h, rgb);
+            File.WriteAllText(Path.ChangeExtension(imgPath, ".txt"), cap);
+        }
+
+        var shardSummary = await DatasetFoundry.CurateAndShardAsync(new DatasetFoundryOptions
+        {
+            InputDirectory = rawDir,
+            OutputShardsDirectory = shardsDir,
+            TargetResolution = 32,
+            MinShortSide = 32,
+            SamplesPerShard = 3
+        });
+        Assert(shardSummary.KeptSamples == 6, $"Expected 6 mixed-aspect images sharded, got {shardSummary.KeptSamples}");
+
+        // 2. Initialize 16-ch Clean-Room project with PatchGAN + Aspect Bucketing ON
+        var profile = DitBlueprint.CreatePreset(DitPreset.Micro, FoundryMode.CleanRoomScratch, ComputeTarget.LocalGpuOrCpu, "cr16_ar_demo", cleanRoomVaeChannels: 16) with
+        {
+            ProjectDir = projDir,
+            RawImagesDir = rawDir,
+            VaeBaseChannels = 8,
+            VaeDownsampleFactor = 4,
+            VaeLatentChannels = 16,
+            VaeTrainSteps = 4,
+            VaeLearningRate = 1e-3,
+            EnableVaePatchGan = true,
+            EnableAspectBucketing = true,
+            CleanRoomVocabSize = 256,
+            CleanRoomTextDim = 32,
+            CleanRoomTextDepth = 1,
+            CleanRoomTextHeads = 4,
+            HiddenDim = 32,
+            Depth = 2,
+            NumHeads = 4,
+            PatchSize = 2,
+            MaxTextTokens = 16,
+            ValidationEverySteps = 4,
+            CheckpointEverySteps = 4,
+            Stages =
+            [
+                new ProgressiveStageSpec
+                {
+                    Name = "stage1_32_cr16",
+                    Resolution = 32,
+                    Steps = 3,
+                    MicroBatchSize = 2,
+                    GradAccum = 1,
+                    LearningRate = 1e-3
+                }
+            ]
+        };
+        ScratchDitEmitter.Emit(profile, projDir);
+
+        // 3. Full pipeline (Phase 1 16-ch VAE + PatchGAN + Aspect Buckets -> Auto .dflat FP16 Pre-Cache -> Phase 2 DiT from .dflat cache!)
+        var logs = new List<string>();
+        int rcAll = await FoundryRuntime.RunTrainingAsync(new TrainingRunOptions
+        {
+            ProjectDirectory = projDir,
+            Phase = "all",
+            Stage = 1,
+            Engine = TrainingEnginePreference.NativeCSharp,
+            MaxStepsOverride = 3,
+            BatchSizeOverride = 2
+        }, new Progress<string>(l => { lock (logs) logs.Add(l); }));
+        Assert(rcAll == 0, $"16-ch full pipeline failed with rc={rcAll}");
+
+        string outDir = Path.Combine(projDir, "out");
+        string cacheDir = NativeLatentCache.GetCacheDirectory(outDir, 32, aspectBucketing: true);
+        string vaePath = Path.Combine(outDir, "cr16_ar_demo_vae.safetensors");
+        Assert(NativeLatentCache.TryLoadValidManifest(cacheDir, vaePath, 32, aspectBucketing: true, out var manifest) && manifest is not null,
+            "Auto-built .dflat FP16 latent cache manifest was missing or invalid");
+        Assert(manifest!.LatentChannels == 16 && manifest.TotalSamples == 6 && manifest.HasFlipTwins && manifest.BucketCounts.Count >= 2,
+            $"Unexpected .dflat manifest: ch={manifest.LatentChannels}, samples={manifest.TotalSamples}, flips={manifest.HasFlipTwins}, buckets={manifest.BucketCounts.Count}");
+        Assert(logs.Any(l => l.Contains("Mounted FP16 .dflat latent cache", StringComparison.OrdinalIgnoreCase)),
+            "Expected Phase 2 DiT to mount the auto-built .dflat FP16 latent cache");
+
+        // 4. Generate rectangular PORTRAIT (24x40) and LANDSCAPE (40x24) PNGs natively in C# (Zero Python!)
+        string portraitPng = await FoundryRuntime.RunGenerateAsync(new GenerateImageOptions
+        {
+            ProjectDirectory = projDir,
+            Prompt = "tall portrait crimson sphere",
+            Steps = 3,
+            CfgScale = 3.0,
+            Width = 24,
+            Height = 40,
+            Seed = 101
+        });
+        var pProbe = DatasetFoundry.ProbeImageFile(portraitPng);
+        Assert(pProbe.IsStaticImage && pProbe.Width == 24 && pProbe.Height == 40,
+            $"Expected 24x40 portrait PNG, got {pProbe.Width}x{pProbe.Height} ({pProbe.ErrorReason})");
+
+        string landscapePng = await FoundryRuntime.RunGenerateAsync(new GenerateImageOptions
+        {
+            ProjectDirectory = projDir,
+            Prompt = "wide landscape emerald stripes",
+            Steps = 3,
+            CfgScale = 3.0,
+            Width = 40,
+            Height = 24,
+            Seed = 102
+        });
+        var lProbe = DatasetFoundry.ProbeImageFile(landscapePng);
+        Assert(lProbe.IsStaticImage && lProbe.Width == 40 && lProbe.Height == 24,
+            $"Expected 40x24 landscape PNG, got {lProbe.Width}x{lProbe.Height} ({lProbe.ErrorReason})");
+
+        // 5. Package 16-ch model into HavenBundle + GGUF Q8_0
+        string bundleSt = Path.Combine(outDir, "cr16_ar_demo_bundle.safetensors");
+        string bundleGguf = Path.Combine(outDir, "cr16_ar_demo-q8_0.gguf");
+        var pkg = ModelPackager.PackageProject(new ModelPackageOptions
+        {
+            ProjectDirectory = projDir,
+            OutputSafeTensorsPath = bundleSt,
+            OutputGgufPath = bundleGguf,
+            GgufQuant = GgufQuantType.Q8_0
+        });
+        Assert(pkg.IncludedDit && pkg.IncludedVae && pkg.IncludedTextEncoder && File.Exists(bundleGguf),
+            "Failed to package 16-ch Clean-Room model into HavenBundle + GGUF");
     }
 
     private static void WriteSyntheticSafeTensors(

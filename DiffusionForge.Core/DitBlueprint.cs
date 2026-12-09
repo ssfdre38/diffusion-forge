@@ -97,6 +97,8 @@ public sealed record ScratchDitProfile
     public bool GradientCheckpointing { get; init; } = false;
     public bool InjectCalibrationPriors { get; init; } = true;
     public bool SmartAugmentations { get; init; } = true;
+    public bool EnableVaePatchGan { get; init; } = true;
+    public bool EnableAspectBucketing { get; init; } = true;
 
     // Progressive Resolution Curriculum
     public IReadOnlyList<ProgressiveStageSpec> Stages { get; init; } = Array.Empty<ProgressiveStageSpec>();
@@ -192,7 +194,8 @@ public static class DitBlueprint
         ComputeTarget backend = ComputeTarget.LocalGpuOrCpu,
         string modelName = "my_image_model",
         FoundryVaeKind? vaeOverride = null,
-        FoundryTextEncoderKind? textEncoderOverride = null)
+        FoundryTextEncoderKind? textEncoderOverride = null,
+        int? cleanRoomVaeChannels = null)
     {
         FoundryVaeKind vae = vaeOverride ?? (mode == FoundryMode.CleanRoomScratch
             ? FoundryVaeKind.CleanRoomCustom
@@ -278,7 +281,7 @@ public static class DitBlueprint
             TextEncoderKind = te,
             VaeDownsampleFactor = vae == FoundryVaeKind.CleanRoomCustom ? vaeDown : 8,
             VaeBaseChannels = vaeBaseCh,
-            VaeLatentChannels = vae == FoundryVaeKind.Flux16Ch ? 16 : 4,
+            VaeLatentChannels = vae == FoundryVaeKind.Flux16Ch ? 16 : (vae == FoundryVaeKind.CleanRoomCustom && cleanRoomVaeChannels is 16 ? 16 : 4),
             VaeTrainSteps = vaeSteps,
             CleanRoomTextDim = textDim,
             CleanRoomTextDepth = textDepth,
@@ -440,6 +443,7 @@ public static class DitBlueprint
             $"  Footprint           : Train States ~{CheckpointInspector.FormatBytes(est.TrainingStatesBytes)} | Infer BF16={CheckpointInspector.FormatBytes(est.InferenceBf16Bytes)} | Q8_0={CheckpointInspector.FormatBytes(est.InferenceQ8Bytes)}",
             $"  Dataset Scale Guide : {est.RecommendedDatasetGuidance}",
             $"  Built-In Priors     : Calibration={(p.InjectCalibrationPriors ? "ON (ColorChecker/HSV Wheel/3D Spheres/Spatial)" : "OFF")} | SmartAug={(p.SmartAugmentations ? "ON (H-Flip/Pan/Tag-Shuffle)" : "OFF")}",
+            $"  Core Fidelity Math  : PatchGAN+Laplacian={(p.EnableVaePatchGan ? "ON" : "OFF")} | AspectBucketing={(p.EnableAspectBucketing ? "ON" : "OFF")} | SD3/FLUX TimestepShift=AUTO",
             $"  Progressive Stages  : {p.Stages.Count} stages ({est.TotalCurriculumSteps:N0} DiT steps):"
         };
         foreach (var st in p.Stages)

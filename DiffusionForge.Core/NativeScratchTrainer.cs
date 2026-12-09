@@ -152,6 +152,38 @@ internal sealed class NativeStreamingSampleLoader : IDisposable
         return caps;
     }
 
+    public IEnumerable<(byte[] ImageBytes, string Caption)> EnumerateOnce()
+    {
+        if (_tarIndex.Count > 0)
+        {
+            for (int idx = 0; idx < _tarIndex.Count; idx++)
+            {
+                var e = _tarIndex[idx];
+                byte[]? data = ReadTarEntrySafe(e.ShardIndex, e.Offset, e.Size);
+                if (data is not null) yield return (data, e.Caption);
+            }
+        }
+        else
+        {
+            for (int idx = 0; idx < _rawFiles.Count; idx++)
+            {
+                string f = _rawFiles[idx];
+                byte[]? data = null;
+                string cap = "";
+                try
+                {
+                    data = File.ReadAllBytes(f);
+                    string txt = Path.ChangeExtension(f, ".txt");
+                    cap = File.Exists(txt)
+                        ? File.ReadAllText(txt).Trim()
+                        : Path.GetFileNameWithoutExtension(f).Replace('_', ' ').Replace('-', ' ');
+                }
+                catch { }
+                if (data is not null) yield return (data, cap);
+            }
+        }
+    }
+
     public IEnumerable<(byte[] ImageBytes, string Caption)> EnumerateShuffledForever(int seed)
     {
         var rng = new Random(seed);
@@ -463,7 +495,9 @@ public sealed class NativeCleanRoomVae
         float klScale, float gradScale,
         Random rng,
         out float[] reconOut,
-        float[]? fixedEps = null)
+        float[]? fixedEps = null,
+        NativePatchDiscriminator? patchDisc = null,
+        float advWeight = 0f)
     {
         // 1. Encoder forward with activation caches
         var encCaches = new List<(object Op, object? Cache, int InCh, int InH, int InW)>(_encoderOps.Count);
@@ -513,10 +547,16 @@ public sealed class NativeCleanRoomVae
         }
         reconOut = cur;
 
-        // 4. Multi-scale structural + chroma loss + KL divergence
+        // 4. Multi-scale structural + Laplacian high-freq + chroma loss + KL divergence + optional PatchGAN adversarial loss
         float rLoss = NativeAutogradMath.VaeReconstructionLossForwardBackward(reconOut, x, h, w, gradScale, out float[] dGrad);
         float klLoss = NativeAutogradMath.KlDivergenceForwardBackward(mu, logvarRaw, klScale, gradScale, out float[] dMuKl, out float[] dLogvarKl);
         float totalLoss = rLoss + klScale * klLoss;
+        if (patchDisc is not null && advWeight > 0f)
+        {
+            float gAdv = patchDisc.GeneratorAdversarialForwardBackward(reconOut, h, w, advWeight, gradScale, out float[] dAdv);
+            NativeAutogradMath.AddInPlace(dGrad, dAdv);
+            totalLoss += advWeight * gAdv;
+        }
 
         // 5. Decoder backward
         for (int i = decCaches.Count - 1; i >= 0; i--)
@@ -720,6 +760,169 @@ public sealed class NativeCleanRoomVae
             for (int i = 0; i < hw; i++)
                 dst[i * ch + c] = src[c * hw + i];
         return dst;
+    }
+}
+
+// ==================== 1B. LIGHTWEIGHT HINGE PATCHGAN DISCRIMINATOR (SHARP FACES/HANDS) ====================
+
+/// <summary>
+/// Ultra-lightweight (~94K param) PatchGAN discriminator trained with Hinge GAN loss alongside
+/// the Clean-Room KL-VAE decoder so reconstructions stay razor-sharp on fine facial features, eyes,
+/// skin texture, and fingers instead of averaging into soft L1/MSE blur.
+/// </summary>
+public sealed class NativePatchDiscriminator
+{
+    public List<NativeParam> Parameters { get; } = new();
+    public long ParameterCount => Parameters.Sum(p => (long)p.Data.Length);
+
+    private readonly NativeParam _c1W, _c1B;
+    private readonly NativeParam _c2W, _c2B, _g2W, _g2B;
+    private readonly NativeParam _c3W, _c3B, _g3W, _g3B;
+    private readonly NativeParam _headW, _headB;
+
+    public sealed record ForwardCache(
+        float[] X, int H, int W,
+        float[] C1, float[] A1, int H1, int W1,
+        float[] C2, float[] Gn2, float[] M2, float[] Is2, float[] A2, int H2, int W2,
+        float[] C3, float[] Gn3, float[] M3, float[] Is3, float[] A3, int H3, int W3);
+
+    public NativePatchDiscriminator(int seed = 1337)
+    {
+        var rng = new Random(seed);
+        _c1W = Add("disc.c1.weight", [32, 3, 3, 3], NativeAutogradMath.InitKaimingConv(32, 3, 3, rng), true);
+        _c1B = Add("disc.c1.bias", [32], new float[32], false);
+
+        _c2W = Add("disc.c2.weight", [64, 32, 3, 3], NativeAutogradMath.InitKaimingConv(64, 32, 3, rng), true);
+        _c2B = Add("disc.c2.bias", [64], new float[64], false);
+        _g2W = Add("disc.g2.weight", [64], NativeAutogradMath.InitOnes(64), false);
+        _g2B = Add("disc.g2.bias", [64], new float[64], false);
+
+        _c3W = Add("disc.c3.weight", [128, 64, 3, 3], NativeAutogradMath.InitKaimingConv(128, 64, 3, rng), true);
+        _c3B = Add("disc.c3.bias", [128], new float[128], false);
+        _g3W = Add("disc.g3.weight", [128], NativeAutogradMath.InitOnes(128), false);
+        _g3B = Add("disc.g3.bias", [128], new float[128], false);
+
+        _headW = Add("disc.head.weight", [1, 128, 3, 3], NativeAutogradMath.InitKaimingConv(1, 128, 3, rng), true);
+        _headB = Add("disc.head.bias", [1], new float[1], false);
+    }
+
+    private NativeParam Add(string name, long[] shape, float[] data, bool decay)
+    {
+        var p = new NativeParam(name, shape, data, decay);
+        Parameters.Add(p);
+        return p;
+    }
+
+    public void ZeroGrad()
+    {
+        foreach (var p in Parameters) p.ZeroGrad();
+    }
+
+    public float[] Forward(float[] x, int h, int w, out ForwardCache cache)
+    {
+        float[] c1 = NativeAutogradMath.Conv2dForward(x, 3, h, w, _c1W, _c1B, 32, 3, 2, 1, out int h1, out int w1);
+        float[] a1 = NativeAutogradMath.LeakyReluForward(c1, 0.2f);
+
+        float[] c2 = NativeAutogradMath.Conv2dForward(a1, 32, h1, w1, _c2W, _c2B, 64, 3, 2, 1, out int h2, out int w2);
+        float[] gn2 = NativeAutogradMath.GroupNormForward(c2, 64, h2, w2, _g2W, _g2B, out float[] m2, out float[] is2);
+        float[] a2 = NativeAutogradMath.LeakyReluForward(gn2, 0.2f);
+
+        float[] c3 = NativeAutogradMath.Conv2dForward(a2, 64, h2, w2, _c3W, _c3B, 128, 3, 2, 1, out int h3, out int w3);
+        float[] gn3 = NativeAutogradMath.GroupNormForward(c3, 128, h3, w3, _g3W, _g3B, out float[] m3, out float[] is3);
+        float[] a3 = NativeAutogradMath.LeakyReluForward(gn3, 0.2f);
+
+        float[] logits = NativeAutogradMath.Conv2dForward(a3, 128, h3, w3, _headW, _headB, 1, 3, 1, 1, out _, out _);
+        cache = new ForwardCache(x, h, w, c1, a1, h1, w1, c2, gn2, m2, is2, a2, h2, w2, c3, gn3, m3, is3, a3, h3, w3);
+        return logits;
+    }
+
+    public float[] Backward(ForwardCache cache, float[] dLogits)
+    {
+        float[] dA3 = NativeAutogradMath.Conv2dBackward(cache.A3, dLogits, 128, cache.H3, cache.W3, _headW, _headB, 1, 3, 1, 1);
+        float[] dGn3 = NativeAutogradMath.LeakyReluBackward(cache.Gn3, dA3, 0.2f);
+        float[] dC3 = NativeAutogradMath.GroupNormBackward(cache.C3, dGn3, 128, cache.H3, cache.W3, _g3W, _g3B, cache.M3, cache.Is3);
+        float[] dA2 = NativeAutogradMath.Conv2dBackward(cache.A2, dC3, 64, cache.H2, cache.W2, _c3W, _c3B, 128, 3, 2, 1);
+
+        float[] dGn2 = NativeAutogradMath.LeakyReluBackward(cache.Gn2, dA2, 0.2f);
+        float[] dC2 = NativeAutogradMath.GroupNormBackward(cache.C2, dGn2, 64, cache.H2, cache.W2, _g2W, _g2B, cache.M2, cache.Is2);
+        float[] dA1 = NativeAutogradMath.Conv2dBackward(cache.A1, dC2, 32, cache.H1, cache.W1, _c2W, _c2B, 64, 3, 2, 1);
+
+        float[] dC1 = NativeAutogradMath.LeakyReluBackward(cache.C1, dA1, 0.2f);
+        return NativeAutogradMath.Conv2dBackward(cache.X, dC1, 3, cache.H, cache.W, _c1W, _c1B, 32, 3, 2, 1);
+    }
+
+    /// <summary>
+    /// Computes Hinge GAN discriminator loss 0.5 * (mean(relu(1 - D(real))) + mean(relu(1 + D(fake))))
+    /// and accumulates gradients into discriminator Parameters.
+    /// </summary>
+    public float HingeDiscriminatorStepBackward(float[] realX, float[] fakeX, int h, int w, float gradScale)
+    {
+        float[] realLogits = Forward(realX, h, w, out var realCache);
+        float invN = 1f / Math.Max(1, realLogits.Length);
+        double realLoss = 0.0;
+        float[] dReal = new float[realLogits.Length];
+        for (int i = 0; i < realLogits.Length; i++)
+        {
+            float margin = 1f - realLogits[i];
+            if (margin > 0f)
+            {
+                realLoss += margin;
+                dReal[i] = -0.5f * invN * gradScale;
+            }
+        }
+        _ = Backward(realCache, dReal);
+
+        float[] fakeLogits = Forward(fakeX, h, w, out var fakeCache);
+        double fakeLoss = 0.0;
+        float[] dFake = new float[fakeLogits.Length];
+        for (int i = 0; i < fakeLogits.Length; i++)
+        {
+            float margin = 1f + fakeLogits[i];
+            if (margin > 0f)
+            {
+                fakeLoss += margin;
+                dFake[i] = 0.5f * invN * gradScale;
+            }
+        }
+        _ = Backward(fakeCache, dFake);
+
+        return (float)(0.5 * (realLoss + fakeLoss) * invN);
+    }
+
+    /// <summary>
+    /// Computes generator adversarial loss (-mean(D(fake))) and returns exact d(advWeight * gAdv)/d(fakeX)
+    /// without mutating discriminator parameter gradients.
+    /// </summary>
+    public float GeneratorAdversarialForwardBackward(float[] fakeX, int h, int w, float advWeight, float gradScale, out float[] dFakeX)
+    {
+        float[][] savedGrads = new float[Parameters.Count][];
+        for (int i = 0; i < Parameters.Count; i++)
+        {
+            savedGrads[i] = new float[Parameters[i].Grad.Length];
+            Buffer.BlockCopy(Parameters[i].Grad, 0, savedGrads[i], 0, savedGrads[i].Length * sizeof(float));
+        }
+
+        try
+        {
+            float[] logits = Forward(fakeX, h, w, out var cache);
+            double mean = 0.0;
+            for (int i = 0; i < logits.Length; i++) mean += logits[i];
+            float invN = 1f / Math.Max(1, logits.Length);
+            float gAdv = (float)(-mean * invN);
+
+            float[] dLogits = new float[logits.Length];
+            float dVal = -advWeight * gradScale * invN;
+            Array.Fill(dLogits, dVal);
+            dFakeX = Backward(cache, dLogits);
+            return gAdv;
+        }
+        finally
+        {
+            for (int i = 0; i < Parameters.Count; i++)
+            {
+                Buffer.BlockCopy(savedGrads[i], 0, Parameters[i].Grad, 0, savedGrads[i].Length * sizeof(float));
+            }
+        }
     }
 }
 
@@ -1347,10 +1550,11 @@ public sealed class NativeHavenDiT
         float[] uncondEmb = new float[condEmb.Length];
         bool[] uncondMask = new bool[condMask.Length];
 
+        int nTok = Math.Max(1, (latH / PatchSize) * (latW / PatchSize));
         for (int s = 0; s < steps; s++)
         {
-            float tCur = 1f - (float)s / steps;
-            float tNext = 1f - (float)(s + 1) / steps;
+            float tCur = NativeAutogradMath.ApplyResolutionTimestepShift(1f - (float)s / steps, nTok);
+            float tNext = NativeAutogradMath.ApplyResolutionTimestepShift(1f - (float)(s + 1) / steps, nTok);
             float dt = tCur - tNext;
             float[] vCond = ForwardInference(x, latH, latW, tCur, condEmb, condMask, useEma: true);
             if (cfgScale > 1f)
@@ -1525,7 +1729,29 @@ public static partial class NativeScratchTrainer
 
         bool useCalibration = options.InjectCalibrationPriorsOverride ?? profile.InjectCalibrationPriors;
         bool useSmartAug = options.SmartAugmentationsOverride ?? profile.SmartAugmentations;
+        bool usePatchGan = options.EnableVaePatchGanOverride ?? profile.EnableVaePatchGan;
+        bool useAspectBucket = options.EnableAspectBucketingOverride ?? profile.EnableAspectBucketing;
+        bool useLatentCache = options.UseLatentCacheOverride ?? true;
+        var gpuInfo = NativeGpuCompute.Probe();
         string simdTag = (Avx2.IsSupported && Fma.IsSupported) ? "AVX2+FMA" : "SIMD";
+        string computeTag = gpuInfo.Kind switch
+        {
+            NativeComputeKind.CudaCuBlas => $"CUDA/cuBLAS ({gpuInfo.DeviceName} — Zero Python)",
+            NativeComputeKind.VulkanCompute => $"Vulkan Compute ({gpuInfo.DeviceName} — Zero Python)",
+            _ => $"CPU (Native C# {simdTag} — Zero Python)"
+        };
+
+        if (phase == "precache")
+        {
+            int stage = Math.Max(1, options.Stage);
+            int targetRes = options.ResolutionOverride > 0
+                ? options.ResolutionOverride
+                : (profile.Stages.Count > 0 ? profile.Stages[Math.Clamp(stage - 1, 0, profile.Stages.Count - 1)].Resolution : 128);
+            string vaePath = Path.Combine(outDir, $"{profile.ModelName}_vae.safetensors");
+            string cacheDir = NativeLatentCache.GetCacheDirectory(outDir, targetRes, useAspectBucket);
+            _ = NativeLatentCache.Build(vaePath, shardsDir, rawDir, cacheDir, targetRes, profile.PatchSize, useAspectBucket, includeFlipTwins: useSmartAug, log: log, telemetry: telemetry, ct: ct);
+            return (0, false);
+        }
 
         if (phase is "vae" or "all")
         {
@@ -1536,14 +1762,29 @@ public static partial class NativeScratchTrainer
             }
             else
             {
-                var (rc, stopped) = RunPhaseVae(options, profile, outDir, shardsDir, rawDir, useCalibration, useSmartAug, simdTag, log, telemetry, ct);
+                var (rc, stopped) = RunPhaseVae(options, profile, outDir, shardsDir, rawDir, useCalibration, useSmartAug, usePatchGan, useAspectBucket, computeTag, log, telemetry, ct);
                 if (rc != 0 || stopped || phase == "vae") return (rc, stopped);
+            }
+        }
+
+        if (phase == "all" && !options.SyntheticSmokeTest && useLatentCache)
+        {
+            int stage = Math.Max(1, options.Stage);
+            int targetRes = options.ResolutionOverride > 0
+                ? options.ResolutionOverride
+                : (profile.Stages.Count > 0 ? profile.Stages[Math.Clamp(stage - 1, 0, profile.Stages.Count - 1)].Resolution : 128);
+            string vaePath = Path.Combine(outDir, $"{profile.ModelName}_vae.safetensors");
+            string cacheDir = NativeLatentCache.GetCacheDirectory(outDir, targetRes, useAspectBucket);
+            if (File.Exists(vaePath) && !NativeLatentCache.TryLoadValidManifest(cacheDir, vaePath, targetRes, useAspectBucket, out _))
+            {
+                log?.Report($"[Native C# Train] Auto-building FP16 Clean-Room .dflat latent cache at {targetRes}px before Phase 2 DiT...");
+                NativeLatentCache.Build(vaePath, shardsDir, rawDir, cacheDir, targetRes, profile.PatchSize, useAspectBucket, includeFlipTwins: useSmartAug, log: log, telemetry: telemetry, ct: ct);
             }
         }
 
         if (phase is "dit" or "all")
         {
-            return RunPhaseDit(options, profile, outDir, shardsDir, rawDir, useCalibration, useSmartAug, simdTag, log, telemetry, ct);
+            return RunPhaseDit(options, profile, outDir, shardsDir, rawDir, useCalibration, useSmartAug, useAspectBucket, useLatentCache, computeTag, log, telemetry, ct);
         }
 
         return (0, false);
@@ -1559,7 +1800,9 @@ public static partial class NativeScratchTrainer
         string rawDir,
         bool injectCalibration,
         bool smartAug,
-        string simdTag,
+        bool usePatchGan,
+        bool useAspectBucket,
+        string computeTag,
         IProgress<string>? log,
         IProgress<TrainingTelemetryEvent>? telemetry,
         CancellationToken ct)
@@ -1572,8 +1815,11 @@ public static partial class NativeScratchTrainer
         float klWeight = (float)profile.VaeKlWeight;
         int valEvery = Math.Max(0, profile.ValidationEverySteps);
         int saveEvery = profile.CheckpointEverySteps > 0 ? Math.Min(profile.CheckpointEverySteps, 250) : 0;
+        int bucketAlign = Math.Max(8, profile.EffectiveVaeDownsample * Math.Max(1, profile.PatchSize));
 
         var vae = new NativeCleanRoomVae(profile.LatentChannels, profile.VaeBaseChannels, profile.EffectiveVaeDownsample);
+        var patchDisc = usePatchGan ? new NativePatchDiscriminator(seed: 1337) : null;
+        int discStart = maxSteps >= 12 ? Math.Min(200, Math.Max(2, maxSteps / 6)) : Math.Max(1, maxSteps / 2);
         int startStep = 0;
 
         string latestVae = Path.Combine(outDir, $"{profile.ModelName}_vae_latest.safetensors");
@@ -1605,7 +1851,7 @@ public static partial class NativeScratchTrainer
             EventType = "start", Phase = "vae", Stage = 0, Step = startStep, TotalSteps = maxSteps, Parameters = vae.ParameterCount
         }, outDir, telemetry);
 
-        log?.Report($"[Kernel] Device: CPU (Native C# {simdTag} — Zero Python) | VAE {vae.ParameterCount / 1e6:0.0}M params | res={resolution}px | batch=1x{batchSize} (eff {batchSize}) | 2-scale+chroma loss | priors={(injectCalibration ? "ON(5%)" : "OFF")} | smart_aug={(smartAug ? "ON" : "OFF")} | auto-checkpoint every {saveEvery} steps.");
+        log?.Report($"[Kernel] Device: {computeTag} | VAE {vae.ParameterCount / 1e6:0.0}M params ({profile.LatentChannels}-ch) | res={resolution}px | batch=1x{batchSize} (eff {batchSize}) | 2-scale+Laplacian+chroma{(usePatchGan ? $"+PatchGAN@{discStart}" : "")} | aspect_buckets={(useAspectBucket ? "ON" : "OFF")} | priors={(injectCalibration ? "ON(5%)" : "OFF")} | smart_aug={(smartAug ? "ON" : "OFF")} | auto-checkpoint every {saveEvery} steps.");
 
         int warmup = Math.Min(200, Math.Max(10, maxSteps / 15));
         var sw = Stopwatch.StartNew();
@@ -1618,20 +1864,32 @@ public static partial class NativeScratchTrainer
             float lr = NativeAutogradMath.CosineLr(step - 1, maxSteps, baseLr, warmup);
             float klScale = klWeight * MathF.Min(1f, (float)step / MathF.Max(1f, warmup * 2f));
             bool wantSample = valEvery > 0 && (step % valEvery == 0 || step == maxSteps);
+            bool discTrainActive = patchDisc is not null && step >= discStart;
+            float advWeight = (patchDisc is not null && step > discStart)
+                ? 0.05f * MathF.Min(1f, (float)(step - discStart) / MathF.Max(1f, MathF.Min(200f, discStart)))
+                : 0f;
 
             vae.ZeroGrad();
             double accumLoss = 0.0;
             float gradScale = 1f / batchSize;
             var sampleTargets = wantSample ? new List<float[]>(4) : null;
             var sampleRecons = wantSample ? new List<float[]>(4) : null;
+            var discPairs = discTrainActive ? new List<(float[] RealX, float[] FakeX, int H, int W)>(batchSize) : null;
             float[]? lastX = null, lastRecon = null;
+            int lastH = resolution, lastW = resolution;
 
             for (int mb = 0; mb < batchSize; mb++)
             {
                 ct.ThrowIfCancellationRequested();
-                float[] x = NextVaeSample(options.SyntheticSmokeTest, injectCalibration && !wantSample, smartAug, resolution, augRng, stream);
-                float sampleLoss = vae.ForwardAndBackward(x, resolution, resolution, klScale, gradScale, augRng, out float[] recon);
+                bool allowBucket = useAspectBucket && !wantSample && !options.SyntheticSmokeTest;
+                var (x, bh, bw) = NextVaeSample(options.SyntheticSmokeTest, injectCalibration && !wantSample, smartAug, allowBucket, resolution, bucketAlign, augRng, stream);
+                float sampleLoss = vae.ForwardAndBackward(
+                    x, bh, bw, klScale, gradScale, augRng, out float[] recon,
+                    patchDisc: advWeight > 0f ? patchDisc : null, advWeight: advWeight);
                 accumLoss += sampleLoss * gradScale;
+
+                if (discPairs is not null)
+                    discPairs.Add((x, recon, bh, bw));
 
                 if (wantSample && sampleTargets!.Count < 4)
                 {
@@ -1642,12 +1900,26 @@ public static partial class NativeScratchTrainer
                 {
                     lastX = x;
                     lastRecon = recon;
+                    lastH = bh;
+                    lastW = bw;
                 }
             }
 
             NativeAutogradMath.ClipGradNorm(vae.Parameters, 1.0f);
             NativeAutogradMath.AdamWStep(vae.Parameters, step, lr, beta1: 0.9f, beta2: 0.99f, weightDecay: 1e-4f);
             vae.ZeroGrad();
+
+            double dLoss = 0.0;
+            if (patchDisc is not null && discPairs is { Count: > 0 })
+            {
+                patchDisc.ZeroGrad();
+                foreach (var (rx, fx, bh, bw) in discPairs)
+                    dLoss += patchDisc.HingeDiscriminatorStepBackward(rx, fx, bh, bw, gradScale) * gradScale;
+                NativeAutogradMath.ClipGradNorm(patchDisc.Parameters, 1.0f);
+                NativeAutogradMath.AdamWStep(patchDisc.Parameters, step, lr * 0.5f, beta1: 0.5f, beta2: 0.99f, weightDecay: 1e-4f);
+                patchDisc.ZeroGrad();
+            }
+
             stepsThisRun++;
 
             string samplePath = "";
@@ -1658,7 +1930,7 @@ public static partial class NativeScratchTrainer
             }
 
             ColorScopeTelemetry? color = (lastRecon is not null && lastX is not null)
-                ? NativeAutogradMath.ComputeColorTelemetry(lastRecon, lastX, resolution, resolution)
+                ? NativeAutogradMath.ComputeColorTelemetry(lastRecon, lastX, lastH, lastW)
                 : null;
 
             double sps = Math.Round(stepsThisRun / Math.Max(1e-3, sw.Elapsed.TotalSeconds), 2);
@@ -1677,7 +1949,8 @@ public static partial class NativeScratchTrainer
             };
             EmitTelemetry(stepEv, outDir, telemetry);
             string colorTag = color is { ColorAccuracyPct: >= 0 } ? $" | color={color.ColorAccuracyPct:0.0}%" : "";
-            log?.Report($"[VAE] step {step}/{maxSteps} | loss={stepEv.Loss:0.00000}{colorTag} | lr={lr:0.##E-0} | {sps:0.00} step/s");
+            string discTag = discTrainActive ? $" | d_loss={dLoss:0.000}" : "";
+            log?.Report($"[VAE] step {step}/{maxSteps} | loss={stepEv.Loss:0.00000}{discTag}{colorTag} | lr={lr:0.##E-0} | {sps:0.00} step/s");
 
             if (saveEvery > 0 && step % saveEvery == 0 && step < maxSteps)
             {
@@ -1703,8 +1976,8 @@ public static partial class NativeScratchTrainer
         int stdCount = 0;
         for (int i = 0; i < 8; i++)
         {
-            float[] x = NextVaeSample(options.SyntheticSmokeTest, false, false, resolution, augRng, stream);
-            var (mu, _, _, _) = vae.EncodeMoments(x, resolution, resolution);
+            var (x, bh, bw) = NextVaeSample(options.SyntheticSmokeTest, false, false, false, resolution, bucketAlign, augRng, stream);
+            var (mu, _, _, _) = vae.EncodeMoments(x, bh, bw);
             double mean = 0.0;
             for (int j = 0; j < mu.Length; j++) mean += mu[j];
             mean /= Math.Max(1, mu.Length);
@@ -1735,7 +2008,9 @@ public static partial class NativeScratchTrainer
         string rawDir,
         bool injectCalibration,
         bool smartAug,
-        string simdTag,
+        bool useAspectBucket,
+        bool useLatentCache,
+        string computeTag,
         IProgress<string>? log,
         IProgress<TrainingTelemetryEvent>? telemetry,
         CancellationToken ct)
@@ -1787,256 +2062,311 @@ public static partial class NativeScratchTrainer
         NativeCleanRoomVae? vae = null;
         NativeCleanRoomTextEncoder? textEnc = null;
         CleanRoomTokenizer? tokenizer = null;
+        NativeLatentCacheReader? latentCache = null;
         var valPrompts = new List<string>();
         using var loader = options.SyntheticSmokeTest ? null : new NativeStreamingSampleLoader(shardsDir, rawDir, log, ct);
 
-        if (!options.SyntheticSmokeTest)
+        try
         {
-            if (loader is null || !loader.HasData)
-                throw new InvalidOperationException("No training images found in shards or raw images directory.");
-
-            string tokPath = Path.Combine(outDir, "tokenizer.json");
-            if (File.Exists(tokPath))
+            if (!options.SyntheticSmokeTest)
             {
-                tokenizer = CleanRoomTokenizer.Load(tokPath);
-            }
-            else
-            {
-                tokenizer = CleanRoomTokenizer.TrainFromDataset(shardsDir, rawDir, profile.CleanRoomVocabSize, log, ct, includeVisualFundamentals: injectCalibration);
-                tokenizer.Save(tokPath);
-            }
-
-            string vaePath = Path.Combine(outDir, $"{profile.ModelName}_vae.safetensors");
-            if (!File.Exists(vaePath))
-                throw new FileNotFoundException($"Clean-Room VAE not found at {vaePath}. Run Phase 1 VAE first!");
-            var vaeRep = CheckpointInspector.Inspect(vaePath);
-            float sf = 1.0f;
-            int vBase = profile.VaeBaseChannels, vDown = profile.EffectiveVaeDownsample, vLat = profile.LatentChannels;
-            if (vaeRep.Metadata.TryGetValue("haven_vae.config_json", out string? vj))
-            {
-                using var vdoc = JsonDocument.Parse(vj);
-                var vr = vdoc.RootElement;
-                if (vr.TryGetProperty("latent_channels", out var lc)) vLat = lc.GetInt32();
-                if (vr.TryGetProperty("base_channels", out var bc)) vBase = bc.GetInt32();
-                if (vr.TryGetProperty("downsample_factor", out var df)) vDown = df.GetInt32();
-                if (vr.TryGetProperty("scaling_factor", out var sfe)) sf = (float)sfe.GetDouble();
-            }
-            vae = new NativeCleanRoomVae(vLat, vBase, vDown, sf);
-            NativeAutogradMath.LoadSafeTensorsIntoParams(vaePath, vae.Parameters);
-            latSide = Math.Max(profile.PatchSize, resolution / Math.Max(1, vDown));
-
-            textEnc = new NativeCleanRoomTextEncoder(tokenizer.Vocab.Count, profile.CleanRoomTextDim, profile.CleanRoomTextDepth, profile.CleanRoomTextHeads, profile.MaxTextTokens);
-            if (ditResumePath is not null)
-            {
-                string rTxt = ditResumePath.Replace("_ema.safetensors", "_text_ema.safetensors", StringComparison.OrdinalIgnoreCase);
-                if (File.Exists(rTxt))
-                    NativeAutogradMath.LoadSafeTensorsIntoParams(rTxt, textEnc.Parameters, loadIntoEma: true);
-            }
-
-            if (!string.IsNullOrWhiteSpace(options.ValidationPrompt))
-                valPrompts.Add(options.ValidationPrompt.Trim());
-            else
-                valPrompts.AddRange(loader.SampleCaptions(4));
-            while (valPrompts.Count < 4) valPrompts.Add(valPrompts.Count > 0 ? valPrompts[0] : "training sample");
-        }
-
-        var allTrainable = new List<NativeParam>(dit.Parameters.Count + (textEnc?.Parameters.Count ?? 0));
-        allTrainable.AddRange(dit.Parameters);
-        if (textEnc is not null) allTrainable.AddRange(textEnc.Parameters);
-
-        if (resumingSameStage)
-        {
-            string optBin = Path.Combine(outDir, "checkpoints", $"{profile.ModelName}_s{stage}_latest_opt.bin");
-            NativeAutogradMath.TryLoadNativeOptimizerState(optBin, allTrainable);
-        }
-
-        using IEnumerator<(byte[] Bytes, string Caption)>? stream = loader?.EnumerateShuffledForever(42 + startStep).GetEnumerator();
-        var rng = new Random(42 + startStep + 4242);
-
-        EmitTelemetry(new TrainingTelemetryEvent
-        {
-            EventType = "start", Phase = "dit", Stage = stage, Step = startStep, TotalSteps = maxSteps, Parameters = dit.ParameterCount
-        }, outDir, telemetry);
-
-        log?.Report($"[Kernel] Device: CPU (Native C# {simdTag} — Zero Python) | DiT {dit.ParameterCount / 1e6:0.0}M params | res={resolution}px ({latSide}x{latSide} lat) | batch=1x{effBatch} | priors={(injectCalibration ? "ON(3%)" : "OFF")} | smart_aug={(smartAug ? "ON" : "OFF")}.");
-
-        int warmup = Math.Min(500, Math.Max(10, maxSteps / 20));
-        var sw = Stopwatch.StartNew();
-        int stepsThisRun = 0;
-
-        for (int step = startStep + 1; step <= maxSteps; step++)
-        {
-            ct.ThrowIfCancellationRequested();
-
-            float lr = NativeAutogradMath.CosineLr(step - 1, maxSteps, baseLr, warmup);
-            foreach (var p in allTrainable) p.ZeroGrad();
-            double accumLoss = 0.0;
-            float gradScale = 1f / effBatch;
-
-            for (int mb = 0; mb < effBatch; mb++)
-            {
-                ct.ThrowIfCancellationRequested();
-                float[] x0, txtEmb;
-                bool[] txtMask;
-                NativeCleanRoomTextEncoder.ForwardCache? txtCache = null;
-
-                if (options.SyntheticSmokeTest)
+                string vaePath = Path.Combine(outDir, $"{profile.ModelName}_vae.safetensors");
+                if (!File.Exists(vaePath))
+                    throw new FileNotFoundException($"Clean-Room VAE not found at {vaePath}. Run Phase 1 VAE first!");
+                var vaeRep = CheckpointInspector.Inspect(vaePath);
+                float sf = 1.0f;
+                int vBase = profile.VaeBaseChannels, vDown = profile.EffectiveVaeDownsample, vLat = profile.LatentChannels;
+                if (vaeRep.Metadata.TryGetValue("haven_vae.config_json", out string? vj))
                 {
-                    x0 = NativeAutogradMath.InitNormal(profile.LatentChannels * latSide * latSide, 1f, rng);
-                    txtEmb = NativeAutogradMath.InitNormal(profile.MaxTextTokens * profile.TextConditionDim, 1f, rng);
-                    txtMask = new bool[profile.MaxTextTokens];
-                    Array.Fill(txtMask, true);
+                    using var vdoc = JsonDocument.Parse(vj);
+                    var vr = vdoc.RootElement;
+                    if (vr.TryGetProperty("latent_channels", out var lc)) vLat = lc.GetInt32();
+                    if (vr.TryGetProperty("base_channels", out var bc)) vBase = bc.GetInt32();
+                    if (vr.TryGetProperty("downsample_factor", out var df)) vDown = df.GetInt32();
+                    if (vr.TryGetProperty("scaling_factor", out var sfe)) sf = (float)sfe.GetDouble();
+                }
+                vae = new NativeCleanRoomVae(vLat, vBase, vDown, sf);
+                NativeAutogradMath.LoadSafeTensorsIntoParams(vaePath, vae.Parameters);
+                vaeDown = vDown;
+                latSide = Math.Max(profile.PatchSize, resolution / Math.Max(1, vDown));
+
+                if (useLatentCache)
+                {
+                    string cacheDir = NativeLatentCache.GetCacheDirectory(outDir, resolution, useAspectBucket);
+                    if (NativeLatentCache.TryLoadValidManifest(cacheDir, vaePath, resolution, useAspectBucket, out var cacheManifest) && cacheManifest is not null && cacheManifest.LatentChannels == vLat)
+                    {
+                        latentCache = new NativeLatentCacheReader(cacheDir, cacheManifest);
+                        log?.Report($"[Native C# DiT S{stage}] Mounted FP16 .dflat latent cache ({latentCache.SampleCount:N0} samples, flips={(cacheManifest.HasFlipTwins ? "ON" : "OFF")}) — skipping image decode + VAE encode every step!");
+                    }
+                }
+
+                if (latentCache is null && (loader is null || !loader.HasData))
+                    throw new InvalidOperationException("No training images found in shards or raw images directory, and no valid .dflat latent cache is available.");
+
+                string tokPath = Path.Combine(outDir, "tokenizer.json");
+                if (File.Exists(tokPath))
+                {
+                    tokenizer = CleanRoomTokenizer.Load(tokPath);
                 }
                 else
                 {
-                    var (px, cap) = NextDitSample(injectCalibration, smartAug, resolution, rng, stream!);
-                    (x0, _, _) = vae!.Encode(px, resolution, resolution, sample: true, rng);
-                    var (ids, msk) = tokenizer!.Encode(cap, profile.MaxTextTokens);
-                    txtEmb = textEnc!.Forward(ids, msk, out txtCache, useEma: false);
-                    txtMask = msk;
+                    tokenizer = CleanRoomTokenizer.TrainFromDataset(shardsDir, rawDir, profile.CleanRoomVocabSize, log, ct, includeVisualFundamentals: injectCalibration);
+                    tokenizer.Save(tokPath);
                 }
 
-                bool dropCfg = rng.NextDouble() < profile.CfgDropoutProb;
-                if (dropCfg)
+                textEnc = new NativeCleanRoomTextEncoder(tokenizer.Vocab.Count, profile.CleanRoomTextDim, profile.CleanRoomTextDepth, profile.CleanRoomTextHeads, profile.MaxTextTokens);
+                if (ditResumePath is not null)
                 {
-                    txtEmb = new float[txtEmb.Length];
-                    txtMask = new bool[txtMask.Length];
+                    string rTxt = ditResumePath.Replace("_ema.safetensors", "_text_ema.safetensors", StringComparison.OrdinalIgnoreCase);
+                    if (File.Exists(rTxt))
+                        NativeAutogradMath.LoadSafeTensorsIntoParams(rTxt, textEnc.Parameters, loadIntoEma: true);
                 }
 
-                // Logit-normal Rectified Flow timestep sampling
-                float zNormal = SampleStdNormal(rng) * (float)profile.LogitNormalStd + (float)profile.LogitNormalMean;
-                float t = Math.Clamp(1f / (1f + MathF.Exp(-zNormal)), 1e-4f, 1f - 1e-4f);
-                float[] eps = NativeAutogradMath.InitNormal(x0.Length, 1f, rng);
-                float[] xT = new float[x0.Length];
-                float[] vTarget = new float[x0.Length];
-                for (int i = 0; i < x0.Length; i++)
+                if (!string.IsNullOrWhiteSpace(options.ValidationPrompt))
+                    valPrompts.Add(options.ValidationPrompt.Trim());
+                else if (loader is not null && loader.HasData)
+                    valPrompts.AddRange(loader.SampleCaptions(4));
+                while (valPrompts.Count < 4) valPrompts.Add(valPrompts.Count > 0 ? valPrompts[0] : "training sample");
+            }
+
+            int bucketAlign = Math.Max(8, vaeDown * Math.Max(1, profile.PatchSize));
+            var allTrainable = new List<NativeParam>(dit.Parameters.Count + (textEnc?.Parameters.Count ?? 0));
+            allTrainable.AddRange(dit.Parameters);
+            if (textEnc is not null) allTrainable.AddRange(textEnc.Parameters);
+
+            if (resumingSameStage)
+            {
+                string optBin = Path.Combine(outDir, "checkpoints", $"{profile.ModelName}_s{stage}_latest_opt.bin");
+                NativeAutogradMath.TryLoadNativeOptimizerState(optBin, allTrainable);
+            }
+
+            using IEnumerator<(byte[] Bytes, string Caption)>? stream = (latentCache is null && loader is not null && loader.HasData)
+                ? loader.EnumerateShuffledForever(42 + startStep).GetEnumerator()
+                : null;
+            using IEnumerator<(float[] ZScaled, int LatH, int LatW, string Caption)>? latentStream = latentCache?.EnumerateShuffledForever(42 + startStep, smartAug).GetEnumerator();
+            var rng = new Random(42 + startStep + 4242);
+
+            EmitTelemetry(new TrainingTelemetryEvent
+            {
+                EventType = "start", Phase = "dit", Stage = stage, Step = startStep, TotalSteps = maxSteps, Parameters = dit.ParameterCount
+            }, outDir, telemetry);
+
+            log?.Report($"[Kernel] Device: {computeTag} | DiT {dit.ParameterCount / 1e6:0.0}M params ({profile.LatentChannels}-ch) | res={resolution}px ({latSide}x{latSide} lat) | batch=1x{effBatch} | latent_cache={(latentCache is not null ? "ON(.dflat)" : "LIVE_VAE")} | aspect_buckets={(useAspectBucket ? "ON" : "OFF")} | shifted_rf=ON | priors={(injectCalibration ? "ON(3%)" : "OFF")} | smart_aug={(smartAug ? "ON" : "OFF")}.");
+
+            int warmup = Math.Min(500, Math.Max(10, maxSteps / 20));
+            var sw = Stopwatch.StartNew();
+            int stepsThisRun = 0;
+
+            for (int step = startStep + 1; step <= maxSteps; step++)
+            {
+                ct.ThrowIfCancellationRequested();
+
+                float lr = NativeAutogradMath.CosineLr(step - 1, maxSteps, baseLr, warmup);
+                foreach (var p in allTrainable) p.ZeroGrad();
+                double accumLoss = 0.0;
+                float gradScale = 1f / effBatch;
+
+                for (int mb = 0; mb < effBatch; mb++)
                 {
-                    xT[i] = (1f - t) * x0[i] + t * eps[i];
-                    vTarget[i] = eps[i] - x0[i];
+                    ct.ThrowIfCancellationRequested();
+                    float[] x0, txtEmb;
+                    bool[] txtMask;
+                    int curLatH = latSide, curLatW = latSide;
+                    NativeCleanRoomTextEncoder.ForwardCache? txtCache = null;
+
+                    if (options.SyntheticSmokeTest)
+                    {
+                        x0 = NativeAutogradMath.InitNormal(profile.LatentChannels * latSide * latSide, 1f, rng);
+                        txtEmb = NativeAutogradMath.InitNormal(profile.MaxTextTokens * profile.TextConditionDim, 1f, rng);
+                        txtMask = new bool[profile.MaxTextTokens];
+                        Array.Fill(txtMask, true);
+                    }
+                    else
+                    {
+                        string cap;
+                        if (injectCalibration && rng.NextDouble() < 0.03)
+                        {
+                            var cal = NativeAutogradMath.GenerateCalibrationSample(resolution, rng, forDit: true);
+                            (x0, curLatH, curLatW) = vae!.Encode(cal.ImageChw, resolution, resolution, sample: true, rng);
+                            cap = cal.Caption;
+                        }
+                        else if (latentStream is not null && latentStream.MoveNext())
+                        {
+                            (x0, curLatH, curLatW, cap) = latentStream.Current;
+                        }
+                        else
+                        {
+                            var (px, bh, bw, sampleCap) = NextDitSample(injectCalibration: false, smartAug, useAspectBucket, resolution, bucketAlign, rng, stream!);
+                            (x0, curLatH, curLatW) = vae!.Encode(px, bh, bw, sample: true, rng);
+                            cap = sampleCap;
+                        }
+
+                        var (ids, msk) = tokenizer!.Encode(cap, profile.MaxTextTokens);
+                        txtEmb = textEnc!.Forward(ids, msk, out txtCache, useEma: false);
+                        txtMask = msk;
+                    }
+
+                    bool dropCfg = rng.NextDouble() < profile.CfgDropoutProb;
+                    if (dropCfg)
+                    {
+                        txtEmb = new float[txtEmb.Length];
+                        txtMask = new bool[txtMask.Length];
+                    }
+
+                    // Logit-normal + SD3/FLUX resolution-shifted Rectified Flow timestep sampling
+                    float zNormal = SampleStdNormal(rng) * (float)profile.LogitNormalStd + (float)profile.LogitNormalMean;
+                    float tBase = Math.Clamp(1f / (1f + MathF.Exp(-zNormal)), 1e-4f, 1f - 1e-4f);
+                    int nTok = Math.Max(1, (curLatH / profile.PatchSize) * (curLatW / profile.PatchSize));
+                    float t = NativeAutogradMath.ApplyResolutionTimestepShift(tBase, nTok);
+                    float[] eps = NativeAutogradMath.InitNormal(x0.Length, 1f, rng);
+                    float[] xT = new float[x0.Length];
+                    float[] vTarget = new float[x0.Length];
+                    for (int i = 0; i < x0.Length; i++)
+                    {
+                        xT[i] = (1f - t) * x0[i] + t * eps[i];
+                        vTarget[i] = eps[i] - x0[i];
+                    }
+
+                    float loss = dit.ForwardAndBackward(xT, curLatH, curLatW, t, txtEmb, txtMask, vTarget, gradScale, out float[] dTextEmb, out _);
+                    accumLoss += loss * gradScale;
+
+                    if (!dropCfg && textEnc is not null && txtCache is not null)
+                        textEnc.Backward(txtCache, dTextEmb);
                 }
 
-                float loss = dit.ForwardAndBackward(xT, latSide, latSide, t, txtEmb, txtMask, vTarget, gradScale, out float[] dTextEmb, out _);
-                accumLoss += loss * gradScale;
+                NativeAutogradMath.ClipGradNorm(allTrainable, (float)profile.GradClipNorm);
+                NativeAutogradMath.AdamWStep(allTrainable, step, lr, beta1: 0.9f, beta2: 0.95f, weightDecay: (float)profile.WeightDecay);
+                foreach (var p in allTrainable) p.ZeroGrad();
 
-                if (!dropCfg && textEnc is not null && txtCache is not null)
-                    textEnc.Backward(txtCache, dTextEmb);
-            }
+                dit.UpdateEma((float)profile.EmaDecay);
+                textEnc?.UpdateEma((float)profile.EmaDecay);
+                stepsThisRun++;
 
-            NativeAutogradMath.ClipGradNorm(allTrainable, (float)profile.GradClipNorm);
-            NativeAutogradMath.AdamWStep(allTrainable, step, lr, beta1: 0.9f, beta2: 0.95f, weightDecay: (float)profile.WeightDecay);
-            foreach (var p in allTrainable) p.ZeroGrad();
-
-            dit.UpdateEma((float)profile.EmaDecay);
-            textEnc?.UpdateEma((float)profile.EmaDecay);
-            stepsThisRun++;
-
-            string samplePath = "";
-            ColorScopeTelemetry? ditColor = null;
-            bool wantSample = valEvery > 0 && (step % valEvery == 0 || step == maxSteps) && vae is not null && textEnc is not null && tokenizer is not null;
-            if (wantSample)
-            {
-                var decodedList = new List<float[]>(2);
-                int nSamples = Math.Min(2, valPrompts.Count);
-                for (int i = 0; i < nSamples; i++)
+                string samplePath = "";
+                ColorScopeTelemetry? ditColor = null;
+                bool wantSample = valEvery > 0 && (step % valEvery == 0 || step == maxSteps) && vae is not null && textEnc is not null && tokenizer is not null;
+                if (wantSample)
                 {
-                    var (vi, vm) = tokenizer!.Encode(valPrompts[i], profile.MaxTextTokens);
-                    float[] ve = textEnc!.Forward(vi, vm, out _, useEma: true);
-                    float[] lat = dit.SampleRectifiedFlow(latSide, latSide, ve, vm, steps: 16, cfgScale: 4.5f, seed: 42 + i);
-                    decodedList.Add(vae!.Decode(lat, latSide, latSide));
+                    var decodedList = new List<float[]>(2);
+                    int nSamples = Math.Min(2, valPrompts.Count);
+                    for (int i = 0; i < nSamples; i++)
+                    {
+                        var (vi, vm) = tokenizer!.Encode(valPrompts[i], profile.MaxTextTokens);
+                        float[] ve = textEnc!.Forward(vi, vm, out _, useEma: true);
+                        float[] lat = dit.SampleRectifiedFlow(latSide, latSide, ve, vm, steps: 16, cfgScale: 4.5f, seed: 42 + i);
+                        decodedList.Add(vae!.Decode(lat, latSide, latSide));
+                    }
+                    ditColor = NativeAutogradMath.ComputeColorTelemetry(decodedList[0], null, resolution, resolution);
+                    samplePath = NativeAutogradMath.SaveSampleGridPng(decodedList, null, resolution, resolution,
+                        Path.Combine(outDir, "samples", $"dit_s{stage}_step_{step:D6}.png"));
                 }
-                ditColor = NativeAutogradMath.ComputeColorTelemetry(decodedList[0], null, resolution, resolution);
-                samplePath = NativeAutogradMath.SaveSampleGridPng(decodedList, null, resolution, resolution,
-                    Path.Combine(outDir, "samples", $"dit_s{stage}_step_{step:D6}.png"));
-            }
 
-            double sps = Math.Round(stepsThisRun / Math.Max(1e-3, sw.Elapsed.TotalSeconds), 2);
-            var stepEv = new TrainingTelemetryEvent
-            {
-                EventType = "step", Phase = "dit", Stage = stage, Step = step, TotalSteps = maxSteps,
-                Loss = Math.Round(accumLoss, 5), LearningRate = lr, StepsPerSec = sps,
-                SampleImagePath = samplePath, Color = ditColor
-            };
-            EmitTelemetry(stepEv, outDir, telemetry);
-            log?.Report($"[DIT S{stage}] step {step}/{maxSteps} | loss={stepEv.Loss:0.00000} | lr={lr:0.##E-0} | {sps:0.00} step/s");
-
-            if (saveEvery > 0 && step % saveEvery == 0 && step < maxSteps)
-            {
-                SaveDitCheckpoint(dit, textEnc, allTrainable, outDir, profile.ModelName, stage, step, savePeriodicStepFile: true);
-                log?.Report($"[DiT S{stage}] Saved periodic checkpoint (step {step:N0}/{maxSteps:N0}).");
-            }
-
-            if (ShouldStop(outDir))
-            {
-                string saved = SaveDitCheckpoint(dit, textEnc, allTrainable, outDir, profile.ModelName, stage, step, savePeriodicStepFile: false);
-                ClearStopSentinel(outDir);
-                log?.Report($"[DiT S{stage}] Graceful stop: saved resumable checkpoint at step {step:N0}/{maxSteps:N0} -> {saved}");
-                EmitTelemetry(new TrainingTelemetryEvent
+                double sps = Math.Round(stepsThisRun / Math.Max(1e-3, sw.Elapsed.TotalSeconds), 2);
+                var stepEv = new TrainingTelemetryEvent
                 {
-                    EventType = "stopped", Phase = "dit", Stage = stage, Step = step, TotalSteps = maxSteps, CheckpointPath = saved
-                }, outDir, telemetry);
-                return (0, true);
+                    EventType = "step", Phase = "dit", Stage = stage, Step = step, TotalSteps = maxSteps,
+                    Loss = Math.Round(accumLoss, 5), LearningRate = lr, StepsPerSec = sps,
+                    SampleImagePath = samplePath, Color = ditColor
+                };
+                EmitTelemetry(stepEv, outDir, telemetry);
+                log?.Report($"[DIT S{stage}] step {step}/{maxSteps} | loss={stepEv.Loss:0.00000} | lr={lr:0.##E-0} | {sps:0.00} step/s");
+
+                if (saveEvery > 0 && step % saveEvery == 0 && step < maxSteps)
+                {
+                    SaveDitCheckpoint(dit, textEnc, allTrainable, outDir, profile.ModelName, stage, step, savePeriodicStepFile: true);
+                    log?.Report($"[DiT S{stage}] Saved periodic checkpoint (step {step:N0}/{maxSteps:N0}).");
+                }
+
+                if (ShouldStop(outDir))
+                {
+                    string saved = SaveDitCheckpoint(dit, textEnc, allTrainable, outDir, profile.ModelName, stage, step, savePeriodicStepFile: false);
+                    ClearStopSentinel(outDir);
+                    log?.Report($"[DiT S{stage}] Graceful stop: saved resumable checkpoint at step {step:N0}/{maxSteps:N0} -> {saved}");
+                    EmitTelemetry(new TrainingTelemetryEvent
+                    {
+                        EventType = "stopped", Phase = "dit", Stage = stage, Step = step, TotalSteps = maxSteps, CheckpointPath = saved
+                    }, outDir, telemetry);
+                    return (0, true);
+                }
             }
+
+            string finalDit = Path.Combine(outDir, $"{profile.ModelName}_stage{stage}_ema.safetensors");
+            NativeAutogradMath.SaveSafeTensorsAtomic(finalDit, dit.Parameters, dit.BuildMetadata(profile.ModelName, maxSteps, stage), useEma: true, asBf16: true);
+            if (textEnc is not null)
+            {
+                string finalText = Path.Combine(outDir, $"{profile.ModelName}_stage{stage}_text_ema.safetensors");
+                NativeAutogradMath.SaveSafeTensorsAtomic(finalText, textEnc.Parameters, textEnc.BuildMetadata(profile.ModelName), useEma: true, asBf16: false);
+            }
+
+            log?.Report($"[DiT S{stage}] Complete -> {finalDit}");
+            EmitTelemetry(new TrainingTelemetryEvent
+            {
+                EventType = "done", Phase = "dit", Stage = stage, Step = maxSteps, TotalSteps = maxSteps, CheckpointPath = Path.GetFullPath(finalDit)
+            }, outDir, telemetry);
+            return (0, false);
         }
-
-        string finalDit = Path.Combine(outDir, $"{profile.ModelName}_stage{stage}_ema.safetensors");
-        NativeAutogradMath.SaveSafeTensorsAtomic(finalDit, dit.Parameters, dit.BuildMetadata(profile.ModelName, maxSteps, stage), useEma: true, asBf16: true);
-        if (textEnc is not null)
+        finally
         {
-            string finalText = Path.Combine(outDir, $"{profile.ModelName}_stage{stage}_text_ema.safetensors");
-            NativeAutogradMath.SaveSafeTensorsAtomic(finalText, textEnc.Parameters, textEnc.BuildMetadata(profile.ModelName), useEma: true, asBf16: false);
+            latentCache?.Dispose();
         }
-
-        log?.Report($"[DiT S{stage}] Complete -> {finalDit}");
-        EmitTelemetry(new TrainingTelemetryEvent
-        {
-            EventType = "done", Phase = "dit", Stage = stage, Step = maxSteps, TotalSteps = maxSteps, CheckpointPath = Path.GetFullPath(finalDit)
-        }, outDir, telemetry);
-        return (0, false);
     }
 
     // ==================== HELPERS (SAMPLING, CHECKPOINT RETENTION, METRICS.JSONL) ====================
 
-    private static float[] NextVaeSample(bool synthetic, bool allowCalibration, bool smartAug, int res, Random rng, IEnumerator<(byte[] Bytes, string Caption)>? stream)
+    private static (float[] ImageChw, int H, int W) NextVaeSample(
+        bool synthetic, bool allowCalibration, bool smartAug, bool aspectBucket, int res, int align, Random rng, IEnumerator<(byte[] Bytes, string Caption)>? stream)
     {
         if (synthetic)
         {
-            if (allowCalibration) return NativeAutogradMath.GenerateCalibrationSample(res, rng, forDit: false).ImageChw;
+            if (allowCalibration) return (NativeAutogradMath.GenerateCalibrationSample(res, rng, forDit: false).ImageChw, res, res);
             float[] n = NativeAutogradMath.InitNormal(3 * res * res, 0.5f, rng);
             for (int i = 0; i < n.Length; i++) n[i] = Math.Clamp(n[i], -1f, 1f);
-            return n;
+            return (n, res, res);
         }
         if (allowCalibration && rng.NextDouble() < 0.05)
-            return NativeAutogradMath.GenerateCalibrationSample(res, rng, forDit: false).ImageChw;
+            return (NativeAutogradMath.GenerateCalibrationSample(res, rng, forDit: false).ImageChw, res, res);
 
         for (int tries = 0; tries < 64 && stream is not null && stream.MoveNext(); tries++)
         {
             try
             {
                 var img = NativeImageDecoder.DecodeBytes(stream.Current.Bytes);
-                return NativeImageDecoder.SmartTransformToTrainingTensor(img, res, rng, smartAug).TensorChw;
+                if (aspectBucket)
+                {
+                    var (bw, bh) = NativeImageDecoder.SnapToAspectBucket(img.Width, img.Height, res, align);
+                    return (NativeImageDecoder.SmartTransformToTrainingTensor(img, bw, bh, rng, smartAug).TensorChw, bh, bw);
+                }
+                return (NativeImageDecoder.SmartTransformToTrainingTensor(img, res, rng, smartAug).TensorChw, res, res);
             }
             catch { }
         }
-        return NativeAutogradMath.GenerateCalibrationSample(res, rng, forDit: false).ImageChw;
+        return (NativeAutogradMath.GenerateCalibrationSample(res, rng, forDit: false).ImageChw, res, res);
     }
 
-    private static (float[] ImageChw, string Caption) NextDitSample(bool allowCalibration, bool smartAug, int res, Random rng, IEnumerator<(byte[] Bytes, string Caption)> stream)
+    private static (float[] ImageChw, int H, int W, string Caption) NextDitSample(
+        bool injectCalibration, bool smartAug, bool aspectBucket, int res, int align, Random rng, IEnumerator<(byte[] Bytes, string Caption)> stream)
     {
-        if (allowCalibration && rng.NextDouble() < 0.03)
-            return NativeAutogradMath.GenerateCalibrationSample(res, rng, forDit: true);
+        if (injectCalibration && rng.NextDouble() < 0.03)
+        {
+            var cal = NativeAutogradMath.GenerateCalibrationSample(res, rng, forDit: true);
+            return (cal.ImageChw, res, res, cal.Caption);
+        }
 
         for (int tries = 0; tries < 64 && stream.MoveNext(); tries++)
         {
             try
             {
                 var img = NativeImageDecoder.DecodeBytes(stream.Current.Bytes);
-                var (tImg, flipped) = NativeImageDecoder.SmartTransformToTrainingTensor(img, res, rng, smartAug);
+                int bw = res, bh = res;
+                if (aspectBucket) (bw, bh) = NativeImageDecoder.SnapToAspectBucket(img.Width, img.Height, res, align);
+                var (tImg, flipped) = NativeImageDecoder.SmartTransformToTrainingTensor(img, bw, bh, rng, smartAug);
                 string cap = NativeAutogradMath.AugmentCaption(stream.Current.Caption, flipped, rng, smartAug);
-                return (tImg, cap);
+                return (tImg, bh, bw, cap);
             }
             catch { }
         }
-        return NativeAutogradMath.GenerateCalibrationSample(res, rng, forDit: true);
+        var fb = NativeAutogradMath.GenerateCalibrationSample(res, rng, forDit: true);
+        return (fb.ImageChw, res, res, fb.Caption);
     }
 
     private static float SampleStdNormal(Random rng)

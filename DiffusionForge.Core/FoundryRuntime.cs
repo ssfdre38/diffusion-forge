@@ -8,10 +8,11 @@ using System.Text.Json;
 
 namespace DiffusionForge.Core;
 
-/// <summary>Python, PyTorch, CUDA, Native C# SIMD, and dependency preflight status for local from-scratch training.</summary>
+/// <summary>Python, PyTorch, CUDA, Native C# GPU/SIMD, and dependency preflight status for local from-scratch training.</summary>
 public sealed record FoundryEnvironmentReport
 {
     public bool NativeCSharpReady => true;
+    public NativeComputeDeviceInfo NativeGpuInfo { get; init; } = new();
     public string? ResolvedPython { get; init; }
     public string PythonVersion { get; init; } = "";
     public bool HasTorch { get; init; }
@@ -88,6 +89,9 @@ public sealed record TrainingRunOptions
     public string? PythonExecutable { get; init; }
     public bool? InjectCalibrationPriorsOverride { get; init; }
     public bool? SmartAugmentationsOverride { get; init; }
+    public bool? EnableVaePatchGanOverride { get; init; }
+    public bool? EnableAspectBucketingOverride { get; init; }
+    public bool? UseLatentCacheOverride { get; init; }
 }
 
 /// <summary>Options for running prompt-to-image generation from a trained Diffusion Forge project.</summary>
@@ -101,6 +105,8 @@ public sealed record GenerateImageOptions
     public int Steps { get; init; } = 28;
     public double CfgScale { get; init; } = 5.0;
     public int Resolution { get; init; } = 0;
+    public int Width { get; init; } = 0;
+    public int Height { get; init; } = 0;
     public int Seed { get; init; } = 42;
     public string? PythonExecutable { get; init; }
 }
@@ -161,12 +167,19 @@ public static class FoundryRuntime
         string? explicitPython = null,
         CancellationToken ct = default)
     {
-        string? py = await Task.Run(() => ResolvePythonExecutable(projectDir, explicitPython), ct).ConfigureAwait(false);
+        var (py, nativeGpu) = await Task.Run(() => (ResolvePythonExecutable(projectDir, explicitPython), NativeGpuCompute.Probe()), ct).ConfigureAwait(false);
+        string nativeLabel = nativeGpu.Kind switch
+        {
+            NativeComputeKind.CudaCuBlas => $"Native CUDA/cuBLAS ({nativeGpu.DeviceName})",
+            NativeComputeKind.VulkanCompute => $"Native Vulkan GPU ({nativeGpu.DeviceName})",
+            _ => "Native C# AVX2/FMA SIMD"
+        };
         if (string.IsNullOrWhiteSpace(py))
         {
             return new FoundryEnvironmentReport
             {
-                Summary = "Native C# AVX2/FMA SIMD Ready (100% Zero-Python Clean-Room training, WD14 ONNX tagging & image generation). Python 3.10+ is optional (only needed for NVIDIA CUDA / Cloud TPU / Hybrid mode)."
+                NativeGpuInfo = nativeGpu,
+                Summary = $"{nativeLabel} Ready (100% Zero-Python Clean-Room training, FP16 latent caching, WD14 ONNX tagging & image generation). Python 3.10+ is optional."
             };
         }
 
@@ -199,7 +212,7 @@ public static class FoundryRuntime
         using var proc = Process.Start(psi);
         if (proc is null)
         {
-            return new FoundryEnvironmentReport { ResolvedPython = py, Summary = $"Failed to launch {py}." };
+            return new FoundryEnvironmentReport { NativeGpuInfo = nativeGpu, ResolvedPython = py, Summary = $"Failed to launch {py}." };
         }
 
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -216,6 +229,7 @@ public static class FoundryRuntime
 
             var rep = new FoundryEnvironmentReport
             {
+                NativeGpuInfo = nativeGpu,
                 ResolvedPython = py,
                 PythonVersion = r.TryGetProperty("py", out var vPy) ? vPy.GetString() ?? "" : "",
                 HasTorch = r.TryGetProperty("torch", out var vT) && vT.GetBoolean(),
@@ -230,15 +244,15 @@ public static class FoundryRuntime
             };
 
             string status = rep.CudaAvailable && rep.IsPyTorchCleanRoomReady
-                ? $"Ready for Clean-Room & GPU Training (CUDA: {rep.GpuName} | Python {rep.PythonVersion} | PyTorch {rep.TorchVersion} + Native C# SIMD)"
+                ? $"Ready for Clean-Room & GPU Training (CUDA: {rep.GpuName} | Python {rep.PythonVersion} | PyTorch {rep.TorchVersion} + {nativeLabel})"
                 : rep.IsPyTorchCleanRoomReady
-                    ? $"Ready for Clean-Room From-Scratch Training (Native C# SIMD Zero-Python + PyTorch {rep.TorchVersion} CPU | Python {rep.PythonVersion})"
-                    : $"Native C# AVX2/FMA SIMD Ready (Zero Python) — optional PyTorch packages missing (torch={rep.HasTorch}, torchvision={rep.HasTorchvision}, safetensors={rep.HasSafetensors}, pillow={rep.HasPillow}).";
+                    ? $"Ready for Clean-Room From-Scratch Training ({nativeLabel} Zero-Python + PyTorch {rep.TorchVersion} CPU | Python {rep.PythonVersion})"
+                    : $"{nativeLabel} Ready (Zero Python) — optional PyTorch packages missing (torch={rep.HasTorch}, torchvision={rep.HasTorchvision}, safetensors={rep.HasSafetensors}, pillow={rep.HasPillow}).";
             return rep with { Summary = status };
         }
         catch (Exception ex)
         {
-            return new FoundryEnvironmentReport { ResolvedPython = py, Summary = $"Environment probe parse error: {ex.Message}" };
+            return new FoundryEnvironmentReport { NativeGpuInfo = nativeGpu, ResolvedPython = py, Summary = $"Environment probe parse error: {ex.Message}" };
         }
     }
 
@@ -332,10 +346,10 @@ public static class FoundryRuntime
             var loadedProfile = DitBlueprint.LoadProject(resolvedDir);
             string normPhase = options.Phase.Trim().ToLowerInvariant();
 
-            bool canRunNative = loadedProfile.Mode == FoundryMode.CleanRoomScratch && normPhase is "vae" or "dit" or "all";
+            bool canRunNative = loadedProfile.Mode == FoundryMode.CleanRoomScratch && normPhase is "vae" or "precache" or "dit" or "all";
             if (options.Engine == TrainingEnginePreference.NativeCSharp && !canRunNative)
             {
-                throw new NotSupportedException("Native C# Zero-Python training supports Clean-Room Scratch mode (phases: vae, dit, all). Use PyTorch Kernel for Hybrid Open-Latent or precache.");
+                throw new NotSupportedException("Native C# Zero-Python training supports Clean-Room Scratch mode (phases: vae, precache, dit, all). Use PyTorch Kernel for Hybrid Open-Latent.");
             }
 
             string? resolvedPy = options.Engine == TrainingEnginePreference.NativeCSharp
@@ -387,7 +401,9 @@ public static class FoundryRuntime
 
         if (prep.UseNative)
         {
-            log?.Report($"[Train] Launching 100% Native C# AVX2/FMA SIMD Trainer (Zero Python | phase={options.Phase} | model={prep.Profile.ModelName})...");
+            var gpuInfo = NativeGpuCompute.Probe();
+            string engineTag = gpuInfo.IsGpuAccelerated ? $"Native C# {gpuInfo.Kind} ({gpuInfo.DeviceName})" : "Native C# AVX2/FMA SIMD";
+            log?.Report($"[Train] Launching 100% {engineTag} Trainer (Zero Python | phase={options.Phase} | model={prep.Profile.ModelName})...");
             var (nativeRc, _) = await NativeScratchTrainer.RunTrainingAsync(
                 options, prep.Profile, prep.Dir, prep.ShardsDir, prep.RawDir, log, telemetry, ct).ConfigureAwait(false);
             return nativeRc;
@@ -401,6 +417,9 @@ public static class FoundryRuntime
         string rawDir = prep.RawDir;
         bool useCalibration = options.InjectCalibrationPriorsOverride ?? profile.InjectCalibrationPriors;
         bool useSmartAug = options.SmartAugmentationsOverride ?? profile.SmartAugmentations;
+        bool usePatchGan = options.EnableVaePatchGanOverride ?? profile.EnableVaePatchGan;
+        bool useAspectBucket = options.EnableAspectBucketingOverride ?? profile.EnableAspectBucketing;
+        bool useLatentCache = options.UseLatentCacheOverride ?? true;
 
         if (phase is "vae" or "all" && profile.Mode == FoundryMode.CleanRoomScratch)
         {
@@ -418,6 +437,8 @@ public static class FoundryRuntime
                 if (options.BatchSizeOverride > 0) { vaeArgs.Add("--batch-size"); vaeArgs.Add(options.BatchSizeOverride.ToString(CultureInfo.InvariantCulture)); }
                 if (!useCalibration) vaeArgs.Add("--no-calibration-priors");
                 if (!useSmartAug) vaeArgs.Add("--no-smart-augment");
+                if (!usePatchGan) vaeArgs.Add("--no-patch-gan");
+                if (!useAspectBucket) vaeArgs.Add("--no-aspect-bucket");
                 if (options.SyntheticSmokeTest) vaeArgs.Add("--synthetic");
 
                 log?.Report($"[Train] Starting Phase 1 — Clean-Room KL-VAE ({profile.ModelName})...");
@@ -426,18 +447,42 @@ public static class FoundryRuntime
             }
         }
 
-        if (phase is "precache" or "all" && profile.Mode == FoundryMode.HybridOpenLatent && !options.SyntheticSmokeTest)
+        if (phase is "precache" or "all" && !options.SyntheticSmokeTest)
         {
             int res = options.ResolutionOverride > 0
                 ? options.ResolutionOverride
                 : (profile.Stages.Count > 0 ? profile.Stages[Math.Clamp(options.Stage - 1, 0, profile.Stages.Count - 1)].Resolution : 256);
-            string latOut = $"latents_{res}";
-            var preArgs = new List<string> { "train_kernel.py", "--phase", "precache", "--shards-dir", shardsDir, "--latents-dir", latOut, "--resolution", res.ToString(CultureInfo.InvariantCulture) };
-            if (!string.IsNullOrWhiteSpace(rawDir)) { preArgs.Add("--raw-dir"); preArgs.Add(rawDir); }
 
-            log?.Report($"[Train] Pre-caching Hybrid latents at {res}px...");
-            int rc = await RunProcessStreamingAsync(py, preArgs, dir, log, telemetry, ct).ConfigureAwait(false);
-            if (rc != 0 || phase == "precache") return rc;
+            if (profile.Mode == FoundryMode.CleanRoomScratch)
+            {
+                string outDir = Path.Combine(dir, "out");
+                string vaePath = Path.Combine(outDir, $"{profile.ModelName}_vae.safetensors");
+                string cacheDir = NativeLatentCache.GetCacheDirectory(outDir, res, useAspectBucket);
+                bool needCache = phase == "precache" ||
+                    (useLatentCache && File.Exists(vaePath) && !NativeLatentCache.TryLoadValidManifest(cacheDir, vaePath, res, useAspectBucket, out _));
+                if (needCache)
+                {
+                    var preArgs = new List<string> { "train_kernel.py", "--phase", "precache", "--config", "dit_config.json", "--shards-dir", shardsDir, "--output-dir", "out", "--resolution", res.ToString(CultureInfo.InvariantCulture) };
+                    if (!string.IsNullOrWhiteSpace(rawDir)) { preArgs.Add("--raw-dir"); preArgs.Add(rawDir); }
+                    if (options.BatchSizeOverride > 0) { preArgs.Add("--batch-size"); preArgs.Add(options.BatchSizeOverride.ToString(CultureInfo.InvariantCulture)); }
+                    if (!useSmartAug) preArgs.Add("--no-smart-augment");
+                    if (!useAspectBucket) preArgs.Add("--no-aspect-bucket");
+
+                    log?.Report($"[Train] Pre-caching Clean-Room FP16 .dflat latents at {res}px...");
+                    int rc = await RunProcessStreamingAsync(py, preArgs, dir, log, telemetry, ct).ConfigureAwait(false);
+                    if (rc != 0 || phase == "precache") return rc;
+                }
+            }
+            else if (profile.Mode == FoundryMode.HybridOpenLatent)
+            {
+                string latOut = $"latents_{res}";
+                var preArgs = new List<string> { "train_kernel.py", "--phase", "precache", "--shards-dir", shardsDir, "--latents-dir", latOut, "--resolution", res.ToString(CultureInfo.InvariantCulture) };
+                if (!string.IsNullOrWhiteSpace(rawDir)) { preArgs.Add("--raw-dir"); preArgs.Add(rawDir); }
+
+                log?.Report($"[Train] Pre-caching Hybrid latents at {res}px...");
+                int rc = await RunProcessStreamingAsync(py, preArgs, dir, log, telemetry, ct).ConfigureAwait(false);
+                if (rc != 0 || phase == "precache") return rc;
+            }
         }
 
         if (phase is "dit" or "all")
@@ -474,6 +519,8 @@ public static class FoundryRuntime
             if (!string.IsNullOrWhiteSpace(options.ValidationPrompt)) { ditArgs.Add("--val-prompt"); ditArgs.Add(options.ValidationPrompt.Trim()); }
             if (!useCalibration) ditArgs.Add("--no-calibration-priors");
             if (!useSmartAug) ditArgs.Add("--no-smart-augment");
+            if (!useAspectBucket) ditArgs.Add("--no-aspect-bucket");
+            if (!useLatentCache) ditArgs.Add("--no-latent-cache");
             if (options.SyntheticSmokeTest) ditArgs.Add("--synthetic");
 
             log?.Report($"[Train] Starting Phase 2 — Rectified Flow HavenDiT Stage {stage} ({profile.ModelName})...");
@@ -543,6 +590,8 @@ public static class FoundryRuntime
         if (!string.IsNullOrWhiteSpace(options.NegativePrompt)) { args.Add("--negative"); args.Add(options.NegativePrompt); }
         if (!string.IsNullOrWhiteSpace(options.DitCheckpointPath)) { args.Add("--dit-path"); args.Add(options.DitCheckpointPath); }
         if (options.Resolution > 0) { args.Add("--resolution"); args.Add(options.Resolution.ToString(CultureInfo.InvariantCulture)); }
+        if (options.Width > 0) { args.Add("--width"); args.Add(options.Width.ToString(CultureInfo.InvariantCulture)); }
+        if (options.Height > 0) { args.Add("--height"); args.Add(options.Height.ToString(CultureInfo.InvariantCulture)); }
 
         int rc = await RunProcessStreamingAsync(py, args, dir, log, null, ct).ConfigureAwait(false);
         if (rc != 0) throw new InvalidOperationException($"Image generation failed with exit code {rc}.");

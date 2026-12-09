@@ -245,7 +245,9 @@ public static class NativeImageGenerator
         int resolution = 0,
         int seed = 42,
         IProgress<string>? log = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        int width = 0,
+        int height = 0)
     {
         ArgumentNullException.ThrowIfNull(loaded);
         var sw = Stopwatch.StartNew();
@@ -257,10 +259,17 @@ public static class NativeImageGenerator
         var textCfg = (TextParams)loaded.TextParamsObj;
         var vaeCfg = (VaeParams)loaded.VaeParamsObj;
 
-        int res = resolution > 0 ? resolution : loaded.DefaultResolution;
-        int latSide = Math.Max(ditCfg.PatchSize, res / Math.Max(1, vaeCfg.DownsampleFactor));
-        if (latSide % ditCfg.PatchSize != 0) latSide = ((latSide + ditCfg.PatchSize - 1) / ditCfg.PatchSize) * ditCfg.PatchSize;
-        int outRes = latSide * vaeCfg.DownsampleFactor;
+        int baseRes = resolution > 0 ? resolution : loaded.DefaultResolution;
+        int reqW = width > 0 ? width : baseRes;
+        int reqH = height > 0 ? height : baseRes;
+        int vDown = Math.Max(1, vaeCfg.DownsampleFactor);
+
+        int latW = Math.Max(ditCfg.PatchSize, reqW / vDown);
+        int latH = Math.Max(ditCfg.PatchSize, reqH / vDown);
+        if (latW % ditCfg.PatchSize != 0) latW = ((latW + ditCfg.PatchSize - 1) / ditCfg.PatchSize) * ditCfg.PatchSize;
+        if (latH % ditCfg.PatchSize != 0) latH = ((latH + ditCfg.PatchSize - 1) / ditCfg.PatchSize) * ditCfg.PatchSize;
+        int outW = latW * vDown;
+        int outH = latH * vDown;
 
         int maxTok = Math.Max(2, Math.Min(ditCfg.MaxTextTokens, textCfg.MaxTokens));
         log?.Report($"[Native C#] Encoding prompt ({maxTok} toks, {textCfg.Depth}L Text Transformer)...");
@@ -283,21 +292,22 @@ public static class NativeImageGenerator
 
         int clampedSteps = Math.Clamp(steps, 1, 200);
         float cfgF = (float)cfgScale;
-        int latLen = ditCfg.LatentChannels * latSide * latSide;
+        int latLen = ditCfg.LatentChannels * latH * latW;
         float[] x = SampleGaussianNoise(latLen, seed);
+        int nTok = Math.Max(1, (latH / ditCfg.PatchSize) * (latW / ditCfg.PatchSize));
 
-        log?.Report($"[Native C#] Running HavenDiT Rectified Flow Euler ({clampedSteps} steps, CFG={cfgF:0.0}, {latSide}x{latSide} latent -> {outRes}x{outRes} RGB)...");
+        log?.Report($"[Native C#] Running HavenDiT Rectified Flow Euler ({clampedSteps} steps, CFG={cfgF:0.0}, {latW}x{latH} latent -> {outW}x{outH} RGB)...");
         for (int s = 0; s < clampedSteps; s++)
         {
             ct.ThrowIfCancellationRequested();
-            float tCur = 1.0f - (float)s / clampedSteps;
-            float tNext = 1.0f - (float)(s + 1) / clampedSteps;
+            float tCur = NativeAutogradMath.ApplyResolutionTimestepShift(1.0f - (float)s / clampedSteps, nTok);
+            float tNext = NativeAutogradMath.ApplyResolutionTimestepShift(1.0f - (float)(s + 1) / clampedSteps, nTok);
             float dt = tCur - tNext;
 
-            float[] vCond = RunDitForward(ditStore, ditCfg, x, latSide, latSide, tCur, condEmb, cMask);
+            float[] vCond = RunDitForward(ditStore, ditCfg, x, latH, latW, tCur, condEmb, cMask);
             if (cfgF > 1.0f)
             {
-                float[] vUncond = RunDitForward(ditStore, ditCfg, x, latSide, latSide, tCur, uncondEmb, uncondMask);
+                float[] vUncond = RunDitForward(ditStore, ditCfg, x, latH, latW, tCur, uncondEmb, uncondMask);
                 for (int i = 0; i < latLen; i++)
                 {
                     float v = vUncond[i] + cfgF * (vCond[i] - vUncond[i]);
@@ -319,11 +329,11 @@ public static class NativeImageGenerator
         }
 
         ct.ThrowIfCancellationRequested();
-        log?.Report($"[Native C#] Decoding {latSide}x{latSide} latent through CleanRoomVAE ({vaeCfg.DownsampleFactor}x upsample)...");
-        float[] rgbChw = RunVaeDecode(vaeStore, vaeCfg, x, latSide, latSide);
+        log?.Report($"[Native C#] Decoding {latW}x{latH} latent through CleanRoomVAE ({vaeCfg.DownsampleFactor}x upsample)...");
+        float[] rgbChw = RunVaeDecode(vaeStore, vaeCfg, x, latH, latW);
 
-        byte[] rgbHwc = new byte[outRes * outRes * 3];
-        int hw = outRes * outRes;
+        int hw = outW * outH;
+        byte[] rgbHwc = new byte[hw * 3];
         for (int i = 0; i < hw; i++)
         {
             rgbHwc[i * 3 + 0] = FloatToByte(rgbChw[0 * hw + i]);
@@ -331,14 +341,14 @@ public static class NativeImageGenerator
             rgbHwc[i * 3 + 2] = FloatToByte(rgbChw[2 * hw + i]);
         }
 
-        byte[] pngBytes = NativePngWriter.EncodeRgbPngBytes(outRes, outRes, rgbHwc);
+        byte[] pngBytes = NativePngWriter.EncodeRgbPngBytes(outW, outH, rgbHwc);
         sw.Stop();
 
         return new NativeGenerateBytesResult
         {
             PngBytes = pngBytes,
-            Width = outRes,
-            Height = outRes,
+            Width = outW,
+            Height = outH,
             ElapsedMs = sw.ElapsedMilliseconds,
             Seed = seed,
             LoadedSource = loaded.SourcePath
@@ -368,7 +378,9 @@ public static class NativeImageGenerator
             options.Resolution,
             options.Seed,
             log,
-            ct);
+            ct,
+            width: options.Width,
+            height: options.Height);
 
         string rawInput = Path.GetFullPath(options.ProjectDirectory);
         string baseDir = File.Exists(rawInput) ? (Path.GetDirectoryName(rawInput) ?? Environment.CurrentDirectory) : rawInput;

@@ -77,11 +77,12 @@ public static unsafe partial class NativeAutogradMath
 {
     // ==================== AVX2 / FMA MULTI-THREADED SGEMM ====================
 
-    /// <summary>C[M,N] += A[M,K] @ B[K,N] (row-major). Uses AVX2/FMA Vector256 4x16 register blocking when available.</summary>
+    /// <summary>C[M,N] += A[M,K] @ B[K,N] (row-major). Dispatches to Native GPU (cuBLAS/Vulkan) when available, else AVX2/FMA 4x16 register-blocked CPU.</summary>
     public static void SgemmNN(float[] a, float[] b, float[] c, int m, int n, int k, bool zeroC = true)
     {
+        if (m == 0 || n == 0 || k == 0) { if (zeroC) Array.Clear(c, 0, m * n); return; }
+        if (NativeGpuCompute.TrySgemm(0, a, b, c, m, n, k, zeroC)) return;
         if (zeroC) Array.Clear(c, 0, m * n);
-        if (m == 0 || n == 0 || k == 0) return;
 
         bool useAvx = Avx2.IsSupported && Fma.IsSupported;
         int tileM = m >= 32 ? 4 : 1;
@@ -250,11 +251,12 @@ public static unsafe partial class NativeAutogradMath
         }
     }
 
-    /// <summary>C[M,N] += A[M,K] @ B[N,K]^T (row-major). Both A and B have contiguous K inner dim -> ideal AVX2 dot products!</summary>
+    /// <summary>C[M,N] += A[M,K] @ B[N,K]^T (row-major). Dispatches to Native GPU when available, else AVX2 dot products.</summary>
     public static void SgemmNT(float[] a, float[] b, float[] c, int m, int n, int k, bool zeroC = true)
     {
+        if (m == 0 || n == 0 || k == 0) { if (zeroC) Array.Clear(c, 0, m * n); return; }
+        if (NativeGpuCompute.TrySgemm(1, a, b, c, m, n, k, zeroC)) return;
         if (zeroC) Array.Clear(c, 0, m * n);
-        if (m == 0 || n == 0 || k == 0) return;
 
         bool useAvx = Avx2.IsSupported && Fma.IsSupported;
 
@@ -336,11 +338,12 @@ public static unsafe partial class NativeAutogradMath
         }
     }
 
-    /// <summary>C[M,N] += A[K,M]^T @ B[K,N]. Transposes A into pooled [M,K] and calls fast SgemmNN.</summary>
+    /// <summary>C[M,N] += A[K,M]^T @ B[K,N]. Dispatches to Native GPU when available, else transposed fast SgemmNN.</summary>
     public static void SgemmTN(float[] a, float[] b, float[] c, int m, int n, int k, bool zeroC = true)
     {
+        if (m == 0 || n == 0 || k == 0) { if (zeroC) Array.Clear(c, 0, m * n); return; }
+        if (NativeGpuCompute.TrySgemm(2, a, b, c, m, n, k, zeroC)) return;
         if (zeroC) Array.Clear(c, 0, m * n);
-        if (m == 0 || n == 0 || k == 0) return;
         float[] aT = ArrayPool<float>.Shared.Rent(m * k);
         try
         {
@@ -719,6 +722,32 @@ public static unsafe partial class NativeAutogradMath
             dX[i] = dY[i] * sig * (1f + v * (1f - sig));
         }
         return dX;
+    }
+
+    public static float[] LeakyReluForward(float[] x, float negSlope = 0.2f)
+    {
+        float[] y = new float[x.Length];
+        for (int i = 0; i < x.Length; i++) y[i] = x[i] >= 0f ? x[i] : x[i] * negSlope;
+        return y;
+    }
+
+    public static float[] LeakyReluBackward(float[] x, float[] dY, float negSlope = 0.2f)
+    {
+        float[] dX = new float[x.Length];
+        for (int i = 0; i < x.Length; i++) dX[i] = x[i] >= 0f ? dY[i] : dY[i] * negSlope;
+        return dX;
+    }
+
+    /// <summary>
+    /// SD3 / FLUX resolution-dependent Rectified Flow timestep shift:
+    /// shifts noise schedules higher at 512px/1024px so high-res training preserves global body/pose coherence.
+    /// At &lt;=256 DiT tokens (128px/256px), alpha = 1.0 (exact identity).
+    /// </summary>
+    public static float ApplyResolutionTimestepShift(float t, int numTokens)
+    {
+        float alpha = Math.Clamp(MathF.Sqrt(MathF.Max(256f, numTokens) / 256f), 1.0f, 4.0f);
+        if (alpha <= 1.001f) return t;
+        return (alpha * t) / (1.0f + (alpha - 1.0f) * t);
     }
 
     public static float[] GeluForward(float[] x)
@@ -1111,10 +1140,11 @@ public static unsafe partial class NativeAutogradMath
             dPred[i] += (sign + diff) * invN * gradScale;
         }
 
-        // 2. Full-resolution 0.2 * Sobel edge loss
+        // 2. Full-resolution 0.2 * Sobel edge loss + 0.15 * Laplacian high-frequency curvature loss
         loss += AddSobelEdgeLoss(pred, target, h, w, weight: 0.2f, gradScale, dPred);
+        loss += AddLaplacianFrequencyLoss(pred, target, h, w, weight: 0.15f, gradScale, dPred);
 
-        // 3. Half-resolution 2-scale pyramid: 0.35 * (L1 + 0.25 * Sobel)
+        // 3. Half-resolution 2-scale pyramid: 0.35 * (L1 + 0.25 * Sobel + 0.15 * Laplacian)
         if (h >= 64 && w >= 64)
         {
             int hh = h / 2, ww = w / 2, hhw = hh * ww, hn = 3 * hhw;
@@ -1131,6 +1161,7 @@ public static unsafe partial class NativeAutogradMath
                 dHalf[i] += sign * invHn * 0.35f * gradScale;
             }
             halfLoss += AddSobelEdgeLoss(pHalf, tHalf, hh, ww, weight: 0.25f, 0.35f * gradScale, dHalf);
+            halfLoss += AddLaplacianFrequencyLoss(pHalf, tHalf, hh, ww, weight: 0.15f, 0.35f * gradScale, dHalf);
             loss += 0.35 * halfLoss;
             AvgPool2x2BackwardAdd(dHalf, 3, h, w, dPred);
         }
@@ -1243,6 +1274,48 @@ public static unsafe partial class NativeAutogradMath
         {
             float dg = dGray[i];
             dPred[i] += dg; dPred[hw + i] += dg; dPred[2 * hw + i] += dg;
+        }
+        return weight * total;
+    }
+
+    /// <summary>
+    /// Exact analytical 2nd-order 2D Laplacian high-frequency curvature loss [[0,-1,0],[-1,4,-1],[0,-1,0]] per RGB channel.
+    /// Directly anchors 1-2px detail (irises, eyelashes, hair strands, fabric weave) against L1/MSE blur!
+    /// </summary>
+    private static double AddLaplacianFrequencyLoss(float[] pred, float[] target, int h, int w, float weight, float gradScale, float[] dPred)
+    {
+        int hw = h * w;
+        int n = 3 * hw;
+        float invN = 1f / n;
+        float gFactor = weight * gradScale * invN;
+        double total = 0.0;
+
+        for (int c = 0; c < 3; c++)
+        {
+            int cOff = c * hw;
+            for (int y = 0; y < h; y++)
+            {
+                int row = cOff + y * w;
+                for (int x = 0; x < w; x++)
+                {
+                    int idx = row + x;
+                    float lp = 4f * pred[idx];
+                    float lt = 4f * target[idx];
+                    if (y > 0) { lp -= pred[idx - w]; lt -= target[idx - w]; }
+                    if (y + 1 < h) { lp -= pred[idx + w]; lt -= target[idx + w]; }
+                    if (x > 0) { lp -= pred[idx - 1]; lt -= target[idx - 1]; }
+                    if (x + 1 < w) { lp -= pred[idx + 1]; lt -= target[idx + 1]; }
+
+                    float diff = lp - lt;
+                    total += MathF.Abs(diff) * invN;
+                    float s = (diff > 0f ? 1f : (diff < 0f ? -1f : 0f)) * gFactor;
+                    dPred[idx] += 4f * s;
+                    if (y > 0) dPred[idx - w] -= s;
+                    if (y + 1 < h) dPred[idx + w] -= s;
+                    if (x > 0) dPred[idx - 1] -= s;
+                    if (x + 1 < w) dPred[idx + 1] -= s;
+                }
+            }
         }
         return weight * total;
     }

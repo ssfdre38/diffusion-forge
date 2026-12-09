@@ -20,7 +20,8 @@ Every single step of the **Clean-Room From-Scratch** workflow now runs **100% na
 | Filename/Folder & Vision LLM Auto-Captioning (Ollama / Haven / OpenAI) | **Native `.NET 10` C#** (`VisionShardCaptioner`) | **No** |
 | Fast Local WD14 v3 ONNX Image Tagger (`swinv2`/`vit`/`convnext`/`eva02`) | **Native `.NET 10` C# P/Invoke (`OrtApi v17`)** (`NativeOnnxWd14`) | **No** (auto-downloads ~12 MB ORT lib) |
 | Clean-Room Dataset Tokenizer Training (`tokenizer.json`) | **Native `.NET 10` C#** (`CleanRoomTokenizer`) | **No** |
-| Clean-Room From-Scratch Training (KL-VAE + Text Transformer + HavenDiT) | **Native `.NET 10` AVX2/FMA SIMD Autograd** (`NativeScratchTrainer`) | **No** (optional `train_kernel.py` for CUDA/TPU) |
+| Clean-Room From-Scratch Training (KL-VAE + PatchGAN + Text Transformer + HavenDiT) | **Native `.NET 10` CUDA/cuBLAS, Vulkan SPIR-V GPU & AVX2/FMA SIMD Autograd** (`NativeGpuCompute` + `NativeScratchTrainer`) | **No** (optional `train_kernel.py` for CUDA/TPU) |
+| Clean-Room Cross-Engine FP16 Variational Latent Cache (`.dflat`) | **Native `.NET 10` C# & PyTorch** (`NativeLatentCache` + `train_kernel.py`) | **No** |
 | Clean-Room Prompt-to-Image Generation + PNG Encoding | **Native `.NET 10` SIMD C#** (`NativeImageGenerator` + `NativePngWriter`) | **No** |
 | `HavenBundle` SafeTensors Packaging, Audit & GGUF v3 Q8_0 Export | **Native `.NET 10` C#** | **No** |
 | OpenAI-Compatible HTTP/REST API Server (`serve`, hot-RAM weights) | **Native `.NET 10` C#** (`DiffusionForgeApiServer`) | **No** |
@@ -28,7 +29,7 @@ Every single step of the **Clean-Room From-Scratch** workflow now runs **100% na
 ## The 5-Step From-Scratch Workflow
 
 1. **New Model & Setup (`init`, `blueprint`, `doctor`, `setup-venv`)**:
-   - **100% Clean-Room Mode (Default — Zero Pretrained Weights & Zero Python Required!)**: Trains your own **Clean-Room KL-VAE**, **Text Transformer**, and **Rectified Flow Latent DiT** (2D Axial RoPE, QK-RMSNorm, SwiGLU, Cross-Attention, adaLN-Zero) natively in **`.NET 10` AVX2/FMA SIMD C#** (`--engine auto` or `--engine native`) — or seamlessly switches to the single minimal `train_kernel.py` (`--engine pytorch`) when an NVIDIA CUDA GPU or Google Cloud TPU is available. Checkpoints (`.safetensors`), `metrics.jsonl`, and `tokenizer.json` are **100% interchangeable** between Native C# and PyTorch!
+   - **100% Clean-Room Mode (Default — Zero Pretrained Weights & Zero Python Required!)**: Trains your own **Clean-Room KL-VAE (4-ch compact OR 16-ch FLUX-grade high-fidelity `--vae-channels 16`)**, **Text Transformer**, and **Rectified Flow Latent DiT** (2D Axial RoPE, QK-RMSNorm, SwiGLU, Cross-Attention, adaLN-Zero, SD3/FLUX resolution-shifted timesteps) natively in **`.NET 10` C#** with **direct Zero-Python CUDA/cuBLAS (`nvcuda`/`cublas64`), Khronos Vulkan 1.1+ SPIR-V Compute (NVIDIA/AMD/Intel), and AVX2/FMA CPU SIMD fallback** (`--engine auto` or `--engine native`) — or seamlessly switches to the single minimal `train_kernel.py` (`--engine pytorch`) when PyTorch CUDA or Google Cloud TPU is available. Checkpoints (`.safetensors`), `.dflat` latent caches, `metrics.jsonl`, and `tokenizer.json` are **100% interchangeable** between Native C# and PyTorch!
    - **Hybrid Open-Latent Mode**: Trains a brand-new Rectified Flow DiT generator from scratch while optionally pairing a frozen open 16-ch FLUX / 4-ch SDXL VAE + T5/CLIP encoder for faster 512px/1024px convergence on GPU or Cloud TPU `v6e`.
    - Size presets from **Micro (~27M DiT / 42.6M owned, 128px→256px single-GPU starter)** up to **XL (~1.6B DiT, 256px→512px→1024px)**.
    - Built-in **Environment Doctor** + one-click isolated project `.venv` setup.
@@ -43,12 +44,16 @@ Every single step of the **Clean-Room From-Scratch** workflow now runs **100% na
    - **Native C# Clean-Room Tokenizer (`tokenize`)** trains `out/tokenizer.json` directly from `.tar` shards or raw `.txt` captions with zero Python.
 
 3. **Train From Scratch (`train`)**:
-   - **Choose Your Engine (`--engine auto|native|pytorch`)**: `Auto` runs **100% Zero-Python Native C# AVX2/FMA SIMD** on CPU (or when Python isn't installed) and automatically selects **PyTorch CUDA/TPU** when an NVIDIA GPU or Cloud TPU is present. Checkpoints are 100% cross-compatible — you can start in C#, resume in PyTorch CUDA, or vice versa.
-   - **Unlimited Dataset Size**: Both `NativeScratchTrainer` and `train_kernel.py` index `.tar` headers in O(1) seek time (~5 MB RAM) for true global cross-shard I.I.D. shuffling across unlimited datasets, with built-in 2-scale structural + BT.601 chroma losses, procedural calibration priors (Macbeth ColorChecker, 360° HSV color wheel, 3D spheres, sharp geometry, spatial grounding), Smart Augmentations, rolling checkpoint retention, graceful stop, and auto-resume.
+   - **Choose Your Engine (`--engine auto|native|pytorch`)**: `Auto` runs **100% Zero-Python Native C# (CUDA/cuBLAS, Vulkan SPIR-V GPU, or AVX2/FMA SIMD)** on AMD/Intel GPUs, CPU, or Python-free NVIDIA hosts, and automatically selects **PyTorch CUDA/TPU** when an NVIDIA PyTorch GPU or Cloud TPU is present. Checkpoints and `.dflat` caches are 100% cross-compatible — you can start in C#, resume in PyTorch CUDA, or vice versa.
+   - **Core Visual Sharpness & Speed Engine**:
+     - **Cross-Engine FP16 Variational Latent Pre-Caching (`--phase precache`, auto-enabled in `--phase all`)**: Pre-encodes the dataset once through your trained Clean-Room VAE into compact `.dflat` FP16 `mu`+`logvar` (+ H-flipped twin) shards, skipping image decoding and frozen VAE passes on every Phase 2 DiT step.
+     - **Sharpness-First VAE Loss**: Combines 2-scale L1/MSE + Sobel edge + **2nd-Order Multi-Scale Laplacian High-Frequency Loss** + BT.601 chroma/color-moment losses + **Lightweight Hinge PatchGAN Discriminator** (`~94K` params, smooth post-warmup ramp) so eyes, faces, and hands stay razor-sharp.
+     - **Area-Preserving Multi-Aspect Bucketing & SD3/FLUX Timestep Shift**: Native portrait/tall/square/landscape/wide buckets (`H*W ≈ R²`) prevent cropping off heads or feet, paired with resolution-shifted Rectified Flow schedules during both training and sampling.
+   - **Unlimited Dataset Size**: Both `NativeScratchTrainer` and `train_kernel.py` index `.tar` headers in O(1) seek time (~5 MB RAM) for true global cross-shard I.I.D. shuffling across unlimited datasets, with procedural calibration priors (Macbeth ColorChecker, 360° HSV color wheel, 3D spheres, sharp geometry, spatial grounding), Smart Augmentations, rolling checkpoint retention, graceful stop, and auto-resume.
    - Live step/loss/speed/LR KPIs, native WPF **Live Loss Curve**, **12-Sector HSV Color Wheel + 24-Bin RGB Spectrum Scope**, and **Live Decoded Sample Preview PNGs**.
 
 4. **Generate & Test (`generate`)**:
-   - Runs **100% natively in `.NET 10` SIMD C# (`NativeImageGenerator` + `NativePngWriter`) with ZERO Python required** for Clean-Room projects AND standalone portable **`HavenBundle` `.safetensors`** files!
+   - Runs **100% natively in `.NET 10` SIMD/GPU C# (`NativeImageGenerator` + `NativePngWriter`) with ZERO Python required** for Clean-Room projects AND standalone portable **`HavenBundle` `.safetensors`** files — including rectangular portrait/landscape generation (`--width 384 --height 512`, `size: "384x512"`, or `384x512` in Studio)!
    - Executes `CleanRoomTokenizer` → `CleanRoomTextEncoder` → `HavenDiT` Rectified Flow Euler CFG → `CleanRoomVAE` Decoder → pure-BCL 24-bit RGB PNG directly inside the WPF Studio or CLI.
 
 5. **Package & Export (`package`, `inspect`, `export-gguf`)**:
@@ -58,10 +63,10 @@ Every single step of the **Clean-Room From-Scratch** workflow now runs **100% na
 
 ```bash
 dotnet run                                                          # Launch 5-tab WPF Studio (Windows)
-dotnet run -- test                                                  # Run unit test suite (18 tests, incl. finite-diff grads & zero-Python E2E)
+dotnet run -- test                                                  # Run unit test suite (21 tests, incl. GPU SPIR-V, PatchGAN, 16-ch, .dflat & E2E)
 
-# 1. Initialize a 100% Clean-Room Micro image model project (emits ONLY 1 thin train_kernel.py)
-dotnet run -- init ./my_model --name my_model --mode clean-room --preset micro
+# 1. Initialize a 100% Clean-Room Micro image model project (optional --vae-channels 16 for FLUX-grade faces/hands)
+dotnet run -- init ./my_model --name my_model --mode clean-room --preset micro --vae-channels 16
 
 # 2. Check local Python / PyTorch / GPU readiness (or bootstrap isolated .venv for training)
 dotnet run -- doctor --project ./my_model
